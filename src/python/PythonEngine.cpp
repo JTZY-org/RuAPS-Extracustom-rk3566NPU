@@ -21,6 +21,10 @@ namespace
     void (*g_apmControllerGPSPosition)(int, int, float, int) = nullptr;
     void (*g_apmControllerSpeed)(int, int, int, float) = nullptr;
     void (*g_apmControllerServo)(int, int) = nullptr;
+    void (*g_apmControllerCBTRSet)(float, float, float, float, float, float, float) = nullptr;
+    void (*g_apmControllerPIDSet)(float, float, float, float, float, float,
+                                  float, float, float, float, float, float,
+                                  float, float, float) = nullptr;
     void (*g_pushBroadcastData)(std::vector<uint8_t>) = nullptr;
 
     template <typename T>
@@ -152,6 +156,84 @@ PyObject *PythonEngine::apm_Servo(PyObject *self, PyObject *args)
     return nullptr;
 }
 
+PyObject *PythonEngine::apm_CBTRSet(PyObject *self, PyObject *args, PyObject *kwargs)
+{
+    float angleRatePitch, angleRateRoll, angleRateYaw;
+    float anglePitch, angleRoll, angleYaw;
+    float throttle;
+    static char *kwlist[] = {
+        const_cast<char *>("angle_rate_pitch"),
+        const_cast<char *>("angle_rate_roll"),
+        const_cast<char *>("angle_rate_yaw"),
+        const_cast<char *>("angle_pitch"),
+        const_cast<char *>("angle_roll"),
+        const_cast<char *>("angle_yaw"),
+        const_cast<char *>("throttle"),
+        nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "fffffff", kwlist,
+                                     &angleRatePitch, &angleRateRoll, &angleRateYaw,
+                                     &anglePitch, &angleRoll, &angleYaw,
+                                     &throttle))
+    {
+        return nullptr;
+    }
+    if (g_apmControllerCBTRSet)
+    {
+        g_apmControllerCBTRSet(angleRatePitch, angleRateRoll, angleRateYaw,
+                               anglePitch, angleRoll, angleYaw,
+                               throttle);
+        Py_RETURN_NONE;
+    }
+    PyErr_SetString(PyExc_RuntimeError, "APMControllerCBTRSet pointer is null");
+    return nullptr;
+}
+
+PyObject *PythonEngine::apm_PIDSet(PyObject *self, PyObject *args, PyObject *kwargs)
+{
+    float angleLimGainPitch, angleLimGainRoll, angleLimGainYaw;
+    float angleGainPitch, angleGainRoll, angleGainYaw;
+    float pSetPitch, pSetRoll, pSetYaw;
+    float iSetPitch, iSetRoll, iSetYaw;
+    float dSetPitch, dSetRoll, dSetYaw;
+    static char *kwlist[] = {
+        const_cast<char *>("angle_lim_gain_pitch"),
+        const_cast<char *>("angle_lim_gain_roll"),
+        const_cast<char *>("angle_lim_gain_yaw"),
+        const_cast<char *>("angle_gain_pitch"),
+        const_cast<char *>("angle_gain_roll"),
+        const_cast<char *>("angle_gain_yaw"),
+        const_cast<char *>("p_set_pitch"),
+        const_cast<char *>("p_set_roll"),
+        const_cast<char *>("p_set_yaw"),
+        const_cast<char *>("i_set_pitch"),
+        const_cast<char *>("i_set_roll"),
+        const_cast<char *>("i_set_yaw"),
+        const_cast<char *>("d_set_pitch"),
+        const_cast<char *>("d_set_roll"),
+        const_cast<char *>("d_set_yaw"),
+        nullptr};
+    if (!PyArg_ParseTupleAndKeywords(args, kwargs, "fffffffffffffff", kwlist,
+                                     &angleLimGainPitch, &angleLimGainRoll, &angleLimGainYaw,
+                                     &angleGainPitch, &angleGainRoll, &angleGainYaw,
+                                     &pSetPitch, &pSetRoll, &pSetYaw,
+                                     &iSetPitch, &iSetRoll, &iSetYaw,
+                                     &dSetPitch, &dSetRoll, &dSetYaw))
+    {
+        return nullptr;
+    }
+    if (g_apmControllerPIDSet)
+    {
+        g_apmControllerPIDSet(angleLimGainPitch, angleLimGainRoll, angleLimGainYaw,
+                              angleGainPitch, angleGainRoll, angleGainYaw,
+                              pSetPitch, pSetRoll, pSetYaw,
+                              iSetPitch, iSetRoll, iSetYaw,
+                              dSetPitch, dSetRoll, dSetYaw);
+        Py_RETURN_NONE;
+    }
+    PyErr_SetString(PyExc_RuntimeError, "APMControllerPIDSet pointer is null");
+    return nullptr;
+}
+
 PyObject *PythonEngine::apm_PushBroadcast(PyObject *self, PyObject *args)
 {
     Py_buffer view;
@@ -180,6 +262,8 @@ static PyMethodDef APMMethods[] = {
     {"set_gps_position", PythonEngine::apm_GPSPosition, METH_VARARGS, "Set flight controller target GPS position (lat_1e-7, lng_1e-7, yawdeg_+-180, alt)"},
     {"set_speed", PythonEngine::apm_Speed, METH_VARARGS, "Set flight controller body-frame speed in cm/s (x, y, z, yaw_rate_deg_s)"},
     {"set_servo", PythonEngine::apm_Servo, METH_VARARGS, "Set servo output (pin, pwm_1000_2000)"},
+    {"set_cbtr", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(PythonEngine::apm_CBTRSet)), METH_VARARGS | METH_KEYWORDS, "Set CBTR attitude/rate/throttle control (angle_rate_pitch, angle_rate_roll, angle_rate_yaw, angle_pitch, angle_roll, angle_yaw, throttle)"},
+    {"set_pid", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(PythonEngine::apm_PIDSet)), METH_VARARGS | METH_KEYWORDS, "Set flight controller PID gains (angle_lim_gain_*, angle_gain_*, p_set_*, i_set_*, d_set_* for pitch, roll, yaw)"},
     {"push_broadcast", PythonEngine::apm_PushBroadcast, METH_VARARGS, "Push broadcast data"},
     {NULL, NULL, 0, NULL}};
 
@@ -453,6 +537,7 @@ PyObject *PythonEngine::buildTelemetryDict(const ControllerData &apmData, const 
     add_float("nav_global_head", apmData._NAV_Global_Head);
     add_int("nav_global_sat_count", apmData._NAV_Global_SATCount);
     add_int("nav_gps_hdop", apmData._NAV_GPS_HDOP);
+    add_int("sen_flow_quality", apmData._SEN_FLOW_Quality);
     add_float("gyro_cycle_time", apmData._GYRO_CYCLE_TIME);
     add_float("battery_voltage", apmData._Battery_Voltage);
     add_float("battery_voltage_single", apmData._Battery_Voltage_Single);
@@ -856,6 +941,8 @@ bool PythonEngine::execute(const UserAppData &data, const std::vector<std::vecto
     g_apmControllerGPSPosition = data.APMData.APMControllerGPSPosition;
     g_apmControllerSpeed = data.APMData.APMControllerSpeed;
     g_apmControllerServo = data.APMData.APMControllerServo;
+    g_apmControllerCBTRSet = data.APMData.APMControllerCBTRSet;
+    g_apmControllerPIDSet = data.APMData.APMControllerPIDSet;
     g_pushBroadcastData = data.pushBroadcastData;
 
     // Ensure we hold the GIL when calling Python C APIs

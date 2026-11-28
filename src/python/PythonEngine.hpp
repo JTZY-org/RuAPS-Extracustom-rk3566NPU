@@ -29,6 +29,8 @@ public:
     static PyObject* apm_GPSPosition(PyObject* self, PyObject* args);
     static PyObject* apm_Speed(PyObject* self, PyObject* args);
     static PyObject* apm_Servo(PyObject* self, PyObject* args);
+    static PyObject* apm_CBTRSet(PyObject* self, PyObject* args, PyObject* kwargs);
+    static PyObject* apm_PIDSet(PyObject* self, PyObject* args, PyObject* kwargs);
     static PyObject* apm_PushBroadcast(PyObject* self, PyObject* args);
 
 private:

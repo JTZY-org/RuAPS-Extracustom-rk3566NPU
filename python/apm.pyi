@@ -23,6 +23,7 @@ class TelemetryData(TypedDict, total=False):
     nav_global_head: Optional[float]
     nav_global_sat_count: Optional[int]
     nav_gps_hdop: Optional[int]
+    sen_flow_quality: Optional[int]  # 0 - 255, larger is better
     gyro_cycle_time: Optional[float]
     battery_voltage: Optional[float]
     battery_voltage_single: Optional[float]
@@ -86,6 +87,44 @@ def set_speed(x: int, y: int, z: int, yaw_rate_deg_s: float) -> None:
 
 def set_servo(pin: int, pwm_in_us: int) -> None:
     """Set servo / motor output PWM (1000 - 2000 us)."""
+    ...
+
+def set_cbtr(
+    angle_rate_pitch: float,
+    angle_rate_roll: float,
+    angle_rate_yaw: float,
+    angle_pitch: float,
+    angle_roll: float,
+    angle_yaw: float,
+    throttle: float,
+) -> None:
+    """
+    Set flight controller CBTR angle rate, angle, and throttle setpoints.
+    Maps to APMControllerCBTRSet.
+    """
+    ...
+
+def set_pid(
+    angle_lim_gain_pitch: float,
+    angle_lim_gain_roll: float,
+    angle_lim_gain_yaw: float,
+    angle_gain_pitch: float,
+    angle_gain_roll: float,
+    angle_gain_yaw: float,
+    p_set_pitch: float,
+    p_set_roll: float,
+    p_set_yaw: float,
+    i_set_pitch: float,
+    i_set_roll: float,
+    i_set_yaw: float,
+    d_set_pitch: float,
+    d_set_roll: float,
+    d_set_yaw: float,
+) -> None:
+    """
+    Set flight controller PID gains (angle limit gain, angle gain, P/I/D for pitch, roll, yaw).
+    Maps to APMControllerPIDSet.
+    """
     ...
 
 def push_broadcast(data: bytes) -> None:

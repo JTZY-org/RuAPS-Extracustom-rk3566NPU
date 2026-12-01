@@ -74,6 +74,10 @@ install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/python/apm.pyi"
     DESTINATION etc/rknn
 )
+install(PROGRAMS
+    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ruapm_watchdog.sh"
+    DESTINATION usr/bin
+)
 
 # CPack configuration
 set(CPACK_GENERATOR "DEB")

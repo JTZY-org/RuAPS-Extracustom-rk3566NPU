@@ -37,10 +37,36 @@ echo ""
 echo ">>> Step 3: Uploading ${DEB_NAME} to target /tmp/..."
 proxychains scp "$DEB_FILE" "${TARGET_DEST}:/tmp/"
 
-# 3. Install package on target via opkg
+# 3. Safely pause watchdog, stop RuAPM_Cli (0-instance check), install DEB, and restart
 echo ""
-echo ">>> Step 4: Installing package on target via opkg..."
-proxychains ssh "${TARGET_DEST}" "opkg install --force-overwrite --force-reinstall --force-downgrade /tmp/${DEB_NAME} && rm -f /tmp/${DEB_NAME} && sync"
+echo ">>> Step 4: Stopping RuAPM_Cli, installing package via opkg, and restarting..."
+proxychains ssh "${TARGET_DEST}" "
+  set -e
+  if [ -x /usr/bin/ruapm_watchdog.sh ]; then
+    /usr/bin/ruapm_watchdog.sh pause || true
+  fi
+  /usr/bin/RuAPM_Cli -s || true
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 1
+    [ -z \"\$(pidof RuAPM_Cli || true)\" ] && break
+  done
+  if [ -n \"\$(pidof RuAPM_Cli || true)\" ]; then
+    echo 'ERROR: RuAPM_Cli did not exit cleanly!' >&2
+    exit 1
+  fi
+  tmux kill-session -t aps 2>/dev/null || true
+
+  opkg install --force-overwrite --force-reinstall --force-downgrade /tmp/${DEB_NAME}
+  rm -f /tmp/${DEB_NAME}
+  rm -rf /etc/rknn/__pycache__
+  sync
+
+  tmux new-session -d -s aps '/usr/bin/RuAPM_Cli -c 2>&1 | tee -a /usr/log/ruapm_cli.log'
+  if [ -x /usr/bin/ruapm_watchdog.sh ]; then
+    /usr/bin/ruapm_watchdog.sh resume || true
+    /usr/bin/ruapm_watchdog.sh start || true
+  fi
+"
 
 echo ""
 echo "========================================="

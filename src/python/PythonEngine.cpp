@@ -308,7 +308,7 @@ PyObject *PythonEngine::apm_PushBroadcast(PyObject *self, PyObject *args)
     if (g_pushBroadcastData)
     {
         std::vector<uint8_t> vec((uint8_t *)view.buf, (uint8_t *)view.buf + view.len);
-        g_pushBroadcastData(vec);
+        TrackFeedbackRelay::pushBroadcastSafe(g_pushBroadcastData, vec);
         // Remember 0xFD 0x01 (track) and 0xFD 0x04 (motor telemetry) to replay after this frame's 0xFE.
         TrackFeedbackRelay::noteFromPython(vec);
         PyBuffer_Release(&view);
@@ -475,18 +475,21 @@ void PythonEngine::cleanup()
     if (!m_initialized)
         return;
 
-    // Use PyGILState to safely decrement reference counts on any thread
-    PyGILState_STATE gstate = PyGILState_Ensure();
+    if (Py_IsInitialized())
+    {
+        // Use PyGILState to safely decrement reference counts on any thread
+        PyGILState_STATE gstate = PyGILState_Ensure();
 
-    Py_XDECREF(g_pythonInitFunc);
-    Py_XDECREF(g_pythonExchangeFunc);
-    Py_XDECREF(m_pythonModule);
+        Py_XDECREF(g_pythonInitFunc);
+        Py_XDECREF(g_pythonExchangeFunc);
+        Py_XDECREF(m_pythonModule);
+
+        PyGILState_Release(gstate);
+    }
 
     g_pythonInitFunc = nullptr;
     g_pythonExchangeFunc = nullptr;
     m_pythonModule = nullptr;
-
-    PyGILState_Release(gstate);
 
     std::cout << "[PythonEngine] Cleaned up Python references." << std::endl;
     m_initialized = false;
@@ -1076,13 +1079,25 @@ bool PythonEngine::reloadModule()
     {
         std::cout << "[PythonEngine] Calling reloaded Python init()..." << std::endl;
         PyObject *pArgs = Py_BuildValue("(iii)", m_vinfo.ImgWidth, m_vinfo.ImgHeight, m_vinfo.PixFormat);
-        PyObject *pValue = PyObject_CallObject(g_pythonInitFunc, pArgs);
-        Py_XDECREF(pArgs);
-        Py_XDECREF(pValue);
+        if (pArgs)
+        {
+            PyObject *pValue = PyObject_CallObject(g_pythonInitFunc, pArgs);
+            if (!pValue)
+            {
+                safePrintPythonError("reload_init");
+            }
+            Py_DECREF(pArgs);
+            Py_XDECREF(pValue);
+        }
+        else
+        {
+            safePrintPythonError("reload_init_args");
+        }
     }
 
+    bool ok = (g_pythonExchangeFunc != nullptr && PyCallable_Check(g_pythonExchangeFunc));
     PyGILState_Release(gstate);
-    return (g_pythonExchangeFunc != nullptr && PyCallable_Check(g_pythonExchangeFunc));
+    return ok;
 }
 #endif
 
@@ -1099,7 +1114,7 @@ bool PythonEngine::execute(const UserAppData &data, const std::vector<std::vecto
     checkAndReloadPython(data.APMData);
 #endif
 
-    if (!g_pythonExchangeFunc || !PyCallable_Check(g_pythonExchangeFunc))
+    if (!g_pythonExchangeFunc)
     {
         return false;
     }
@@ -1129,12 +1144,18 @@ bool PythonEngine::execute(const UserAppData &data, const std::vector<std::vecto
     g_apmControllerGPSPosition = data.APMData.APMControllerGPSPosition;
     g_apmControllerSpeed = data.APMData.APMControllerSpeed;
     g_apmControllerServo = data.APMData.APMControllerServo;
-    g_apmControllerCBTRSet = data.APMData.APMControllerCBTRSet;
-    g_apmControllerPIDSet = data.APMData.APMControllerPIDSet;
+    // 机上 RuAPM_Cli 的 ControllerData 没有 CBTR/PID 指针，保持空，避免读越界。
+    g_apmControllerCBTRSet = nullptr;
+    g_apmControllerPIDSet = nullptr;
     g_pushBroadcastData = data.pushBroadcastData;
 
-    // Ensure we hold the GIL when calling Python C APIs
+    // Ensure we hold the GIL when calling Python C APIs (including PyCallable_Check)
     PyGILState_STATE gstate = PyGILState_Ensure();
+    if (!PyCallable_Check(g_pythonExchangeFunc))
+    {
+        PyGILState_Release(gstate);
+        return false;
+    }
 
     // Pack telemetry and camera frame data safely (CRASH-05: never pass NULL + non-zero size to PyBytes_FromStringAndSize)
     PyObject *pTelemetry = buildTelemetryDict(data.APMData, broadcastPackets);

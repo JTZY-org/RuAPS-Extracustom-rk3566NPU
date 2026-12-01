@@ -132,7 +132,7 @@ public:
             std::vector<uint8_t> broadcastData = serialize(boxDet);
             if (pushCallback)
             {
-                pushCallback(broadcastData);
+                TrackFeedbackRelay::pushBroadcastSafe(pushCallback, std::move(broadcastData));
             }
 
             TrackedBox tb;

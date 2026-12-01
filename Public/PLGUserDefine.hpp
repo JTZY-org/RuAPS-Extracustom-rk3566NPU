@@ -88,14 +88,10 @@ struct ControllerData
     void (*APMControllerSpeed)(int x, int y, int z, float yawdegs);                   // In CM/S, yawdegs in deg/s
     void (*APMControllerServo)(int pin, int PWMInUs);                                 // you can override Motor output for fun, PWM is 1000 - 2000, If Oneshot enable, only oneshot here, use PWM for servo
 
-    void (*APMControllerCBTRSet)(float AngleRate_Pitch, float AngleRate__Roll, float AngleRate___Yaw,
-                                 float Angle_Pitch, float Angle__Roll, float Angle___Yaw,
-                                 float Throttle);
-    void (*APMControllerPIDSet)(float AngleLimGain_Pitch, float AngleLimGain__Roll, float AngleLimGain___Yaw,
-                                float AngleGain_Pitch, float AngleGain__Roll, float AngleGain___Yaw,
-                                float PSet_Pitch, float PSet__Roll, float PSet___Yaw,
-                                float ISet_Pitch, float ISet__Roll, float ISet___Yaw,
-                                float DSet_Pitch, float DSet__Roll, float DSet___Yaw);
+    // APMControllerCBTRSet / APMControllerPIDSet 存在于更新的飞控头文件，但当前机上 RuAPM_Cli
+    // 仍按旧布局按值传入 UserAppData。把这两个指针放进结构体会整体后移 16 字节，
+    // cameraFrame / pushBroadcast 读错，进程会在启动后数秒退出。
+    // Python 的 set_cbtr / set_pid 保留，指针保持空，调用时返回错误，直到 RuAPM_Cli 一起更新。
 };
 
 struct UserAppData

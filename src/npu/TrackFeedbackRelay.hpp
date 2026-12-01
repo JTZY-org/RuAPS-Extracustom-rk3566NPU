@@ -17,6 +17,18 @@
 class TrackFeedbackRelay
 {
 public:
+    // Serialize all calls into host pushBroadcastData across Python and YOLO worker threads.
+    template <typename Callback>
+    static void pushBroadcastSafe(Callback &&pushCallback, std::vector<uint8_t> packet)
+    {
+        if (!pushCallback)
+        {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(pushMutex());
+        pushCallback(std::move(packet));
+    }
+
     static void noteFromPython(const std::vector<uint8_t> &packet)
     {
         if (packet.size() == 11 && packet[0] == 0xFD && packet[1] == 0x01)
@@ -74,15 +86,21 @@ public:
         }
         if (!trackCopy.empty())
         {
-            pushCallback(std::move(trackCopy));
+            pushBroadcastSafe(pushCallback, std::move(trackCopy));
         }
         if (!motorCopy.empty())
         {
-            pushCallback(std::move(motorCopy));
+            pushBroadcastSafe(pushCallback, std::move(motorCopy));
         }
     }
 
 private:
+    static std::mutex &pushMutex()
+    {
+        static std::mutex m;
+        return m;
+    }
+
     struct State
     {
         std::mutex mu;

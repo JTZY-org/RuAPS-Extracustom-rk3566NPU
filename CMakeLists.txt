@@ -70,7 +70,6 @@ install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/python/protocol.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/python/servo_controller.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/python/color_detector.py"
-    "${CMAKE_CURRENT_SOURCE_DIR}/python/vcm_controller.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/python/apm.pyi"
     DESTINATION etc/rknn
 )

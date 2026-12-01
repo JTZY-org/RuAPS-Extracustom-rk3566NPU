@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <algorithm>
+#include <cmath>
 #include <sstream>
 #include "src/npu/ProtocolSerializer.hpp"
 #include "src/npu/TrackFeedbackRelay.hpp"
@@ -58,6 +59,33 @@ namespace
             
         return true;
     }
+
+    constexpr size_t MAX_FRAME_BYTES = 32 * 1024 * 1024;
+
+    // CRASH-01 fix: NEVER call PyErr_Print() / PyErr_PrintEx(1) because SystemExit calls C exit() and kills RuAPM_Cli!
+    void safePrintPythonError(const char *context)
+    {
+        if (!PyErr_Occurred())
+        {
+            return;
+        }
+        if (PyErr_ExceptionMatches(PyExc_SystemExit) || PyErr_ExceptionMatches(PyExc_KeyboardInterrupt))
+        {
+            static auto s_lastSysExitLog = std::chrono::steady_clock::time_point::min();
+            auto now = std::chrono::steady_clock::now();
+            if (s_lastSysExitLog == std::chrono::steady_clock::time_point::min() ||
+                std::chrono::duration_cast<std::chrono::seconds>(now - s_lastSysExitLog).count() >= 5)
+            {
+                s_lastSysExitLog = now;
+                std::cerr << "[PythonEngine] Blocked SystemExit/KeyboardInterrupt in "
+                          << (context ? context : "unknown") << " (host process protected)" << std::endl;
+            }
+            PyErr_Clear();
+            return;
+        }
+        PyErr_PrintEx(0);
+        PyErr_Clear();
+    }
 }
 
 // CPython wrappers implementation
@@ -96,6 +124,11 @@ PyObject *PythonEngine::apm_Position(PyObject *self, PyObject *args)
     {
         return nullptr;
     }
+    if (!std::isfinite(yaw))
+    {
+        PyErr_SetString(PyExc_ValueError, "set_position yaw must be finite");
+        return nullptr;
+    }
     bool resetHome = PyObject_IsTrue(resetHomeObj);
     if (g_apmControllerPosition)
     {
@@ -112,6 +145,11 @@ PyObject *PythonEngine::apm_GPSPosition(PyObject *self, PyObject *args)
     float yaw;
     if (!PyArg_ParseTuple(args, "iifi", &lat, &lng, &yaw, &alt))
     {
+        return nullptr;
+    }
+    if (!std::isfinite(yaw))
+    {
+        PyErr_SetString(PyExc_ValueError, "set_gps_position yaw must be finite");
         return nullptr;
     }
     if (g_apmControllerGPSPosition)
@@ -131,6 +169,11 @@ PyObject *PythonEngine::apm_Speed(PyObject *self, PyObject *args)
     {
         return nullptr;
     }
+    if (!std::isfinite(yaw))
+    {
+        PyErr_SetString(PyExc_ValueError, "set_speed yaw_rate must be finite");
+        return nullptr;
+    }
     if (g_apmControllerSpeed)
     {
         g_apmControllerSpeed(x, y, z, yaw);
@@ -145,6 +188,11 @@ PyObject *PythonEngine::apm_Servo(PyObject *self, PyObject *args)
     int pin, pwm;
     if (!PyArg_ParseTuple(args, "ii", &pin, &pwm))
     {
+        return nullptr;
+    }
+    if (pwm < 500 || pwm > 2500)
+    {
+        PyErr_SetString(PyExc_ValueError, "set_servo pwm out of safe range [500, 2500]");
         return nullptr;
     }
     if (g_apmControllerServo)
@@ -175,6 +223,13 @@ PyObject *PythonEngine::apm_CBTRSet(PyObject *self, PyObject *args, PyObject *kw
                                      &anglePitch, &angleRoll, &angleYaw,
                                      &throttle))
     {
+        return nullptr;
+    }
+    if (!std::isfinite(angleRatePitch) || !std::isfinite(angleRateRoll) || !std::isfinite(angleRateYaw) ||
+        !std::isfinite(anglePitch) || !std::isfinite(angleRoll) || !std::isfinite(angleYaw) ||
+        !std::isfinite(throttle))
+    {
+        PyErr_SetString(PyExc_ValueError, "set_cbtr arguments must be finite");
         return nullptr;
     }
     if (g_apmControllerCBTRSet)
@@ -221,6 +276,15 @@ PyObject *PythonEngine::apm_PIDSet(PyObject *self, PyObject *args, PyObject *kwa
     {
         return nullptr;
     }
+    if (!std::isfinite(angleLimGainPitch) || !std::isfinite(angleLimGainRoll) || !std::isfinite(angleLimGainYaw) ||
+        !std::isfinite(angleGainPitch) || !std::isfinite(angleGainRoll) || !std::isfinite(angleGainYaw) ||
+        !std::isfinite(pSetPitch) || !std::isfinite(pSetRoll) || !std::isfinite(pSetYaw) ||
+        !std::isfinite(iSetPitch) || !std::isfinite(iSetRoll) || !std::isfinite(iSetYaw) ||
+        !std::isfinite(dSetPitch) || !std::isfinite(dSetRoll) || !std::isfinite(dSetYaw))
+    {
+        PyErr_SetString(PyExc_ValueError, "set_pid arguments must be finite");
+        return nullptr;
+    }
     if (g_apmControllerPIDSet)
     {
         g_apmControllerPIDSet(angleLimGainPitch, angleLimGainRoll, angleLimGainYaw,
@@ -245,7 +309,7 @@ PyObject *PythonEngine::apm_PushBroadcast(PyObject *self, PyObject *args)
     {
         std::vector<uint8_t> vec((uint8_t *)view.buf, (uint8_t *)view.buf + view.len);
         g_pushBroadcastData(vec);
-        // Remember 0xFD 0x01 and re-push after this frame's 0xFE. Other broadcast packets are not cached.
+        // Remember 0xFD 0x01 (track) and 0xFD 0x04 (motor telemetry) to replay after this frame's 0xFE.
         TrackFeedbackRelay::noteFromPython(vec);
         PyBuffer_Release(&view);
         Py_RETURN_NONE;
@@ -308,8 +372,18 @@ bool PythonEngine::initialize(const V4L2Tools::V4l2Info &vinfo)
 #endif
 
     std::cout << "[PythonEngine] Registering APM module & Initializing Python..." << std::endl;
-    PyImport_AppendInittab("apm", PyInit_apm);
-    Py_Initialize();
+    bool initializedHere = false;
+    PyGILState_STATE gstate = PyGILState_UNLOCKED;
+    if (!Py_IsInitialized())
+    {
+        PyImport_AppendInittab("apm", PyInit_apm);
+        Py_Initialize();
+        initializedHere = true;
+    }
+    else
+    {
+        gstate = PyGILState_Ensure();
+    }
 
     PyRun_SimpleString("import sys; sys.path.append('/etc/rknn'); sys.path.append('.')");
 
@@ -323,9 +397,20 @@ bool PythonEngine::initialize(const V4L2Tools::V4l2Info &vinfo)
         {
             std::cout << "[PythonEngine] Calling Python init()..." << std::endl;
             PyObject *pArgs = Py_BuildValue("(iii)", vinfo.ImgWidth, vinfo.ImgHeight, vinfo.PixFormat);
-            PyObject *pValue = PyObject_CallObject(g_pythonInitFunc, pArgs);
-            Py_XDECREF(pArgs);
-            Py_XDECREF(pValue);
+            if (pArgs)
+            {
+                PyObject *pValue = PyObject_CallObject(g_pythonInitFunc, pArgs);
+                if (!pValue)
+                {
+                    safePrintPythonError("init");
+                }
+                Py_DECREF(pArgs);
+                Py_XDECREF(pValue);
+            }
+            else
+            {
+                safePrintPythonError("init_args");
+            }
         }
 
 #if ENABLE_PYTHON_HOT_RELOAD
@@ -357,13 +442,29 @@ bool PythonEngine::initialize(const V4L2Tools::V4l2Info &vinfo)
 #endif
 
         m_initialized = true;
-        m_mainThreadState = PyEval_SaveThread(); // Release GIL
+        if (initializedHere)
+        {
+            m_mainThreadState = PyEval_SaveThread(); // Release GIL
+        }
+        else
+        {
+            PyGILState_Release(gstate);
+        }
         return true;
     }
     else
     {
-        PyErr_Print();
+        safePrintPythonError("import user_app");
         std::cerr << "[PythonEngine] Failed to import Python module 'user_app'" << std::endl;
+        // CRASH-07 fix: ALWAYS release GIL on error path so other threads calling PyGILState_Ensure never deadlock
+        if (initializedHere)
+        {
+            m_mainThreadState = PyEval_SaveThread();
+        }
+        else
+        {
+            PyGILState_Release(gstate);
+        }
         return false;
     }
 }
@@ -400,18 +501,25 @@ void PythonEngine::cleanup()
 PyObject *PythonEngine::packFloatArray(float *const *arr, int size)
 {
     PyObject *pList = PyList_New(size);
+    if (!pList)
+    {
+        PyErr_Clear();
+        return nullptr;
+    }
     for (int i = 0; i < size; ++i)
     {
         if (isValidPointer(arr[i]))
         {
             PyObject *val = PyFloat_FromDouble(*arr[i]);
-            PyList_SetItem(pList, i, val);
+            if (val)
+            {
+                PyList_SetItem(pList, i, val);
+                continue;
+            }
+            PyErr_Clear();
         }
-        else
-        {
-            Py_INCREF(Py_None);
-            PyList_SetItem(pList, i, Py_None);
-        }
+        Py_INCREF(Py_None);
+        PyList_SetItem(pList, i, Py_None);
     }
     return pList;
 }
@@ -419,18 +527,25 @@ PyObject *PythonEngine::packFloatArray(float *const *arr, int size)
 PyObject *PythonEngine::packIntArray(int *const *arr, int size)
 {
     PyObject *pList = PyList_New(size);
+    if (!pList)
+    {
+        PyErr_Clear();
+        return nullptr;
+    }
     for (int i = 0; i < size; ++i)
     {
         if (isValidPointer(arr[i]))
         {
             PyObject *val = PyLong_FromLong(*arr[i]);
-            PyList_SetItem(pList, i, val);
+            if (val)
+            {
+                PyList_SetItem(pList, i, val);
+                continue;
+            }
+            PyErr_Clear();
         }
-        else
-        {
-            Py_INCREF(Py_None);
-            PyList_SetItem(pList, i, Py_None);
-        }
+        Py_INCREF(Py_None);
+        PyList_SetItem(pList, i, Py_None);
     }
     return pList;
 }
@@ -438,18 +553,25 @@ PyObject *PythonEngine::packIntArray(int *const *arr, int size)
 PyObject *PythonEngine::packDoubleArray(double *const *arr, int size)
 {
     PyObject *pList = PyList_New(size);
+    if (!pList)
+    {
+        PyErr_Clear();
+        return nullptr;
+    }
     for (int i = 0; i < size; ++i)
     {
         if (isValidPointer(arr[i]))
         {
             PyObject *val = PyFloat_FromDouble(*arr[i]);
-            PyList_SetItem(pList, i, val);
+            if (val)
+            {
+                PyList_SetItem(pList, i, val);
+                continue;
+            }
+            PyErr_Clear();
         }
-        else
-        {
-            Py_INCREF(Py_None);
-            PyList_SetItem(pList, i, Py_None);
-        }
+        Py_INCREF(Py_None);
+        PyList_SetItem(pList, i, Py_None);
     }
     return pList;
 }
@@ -457,14 +579,26 @@ PyObject *PythonEngine::packDoubleArray(double *const *arr, int size)
 PyObject *PythonEngine::buildTelemetryDict(const ControllerData &apmData, const std::vector<std::vector<uint8_t>> &broadcastPackets)
 {
     PyObject *pTelemetry = PyDict_New();
+    if (!pTelemetry)
+    {
+        PyErr_Clear();
+        return nullptr;
+    }
 
     auto add_float = [&](const char *key, float *ptr)
     {
         if (isValidPointer(ptr))
         {
             PyObject *val = PyFloat_FromDouble(*ptr);
-            PyDict_SetItemString(pTelemetry, key, val);
-            Py_DECREF(val);
+            if (val)
+            {
+                PyDict_SetItemString(pTelemetry, key, val);
+                Py_DECREF(val);
+            }
+            else
+            {
+                PyErr_Clear();
+            }
         }
     };
     auto add_double = [&](const char *key, double *ptr)
@@ -472,8 +606,15 @@ PyObject *PythonEngine::buildTelemetryDict(const ControllerData &apmData, const 
         if (isValidPointer(ptr))
         {
             PyObject *val = PyFloat_FromDouble(*ptr);
-            PyDict_SetItemString(pTelemetry, key, val);
-            Py_DECREF(val);
+            if (val)
+            {
+                PyDict_SetItemString(pTelemetry, key, val);
+                Py_DECREF(val);
+            }
+            else
+            {
+                PyErr_Clear();
+            }
         }
     };
     auto add_int = [&](const char *key, int *ptr)
@@ -481,8 +622,15 @@ PyObject *PythonEngine::buildTelemetryDict(const ControllerData &apmData, const 
         if (isValidPointer(ptr))
         {
             PyObject *val = PyLong_FromLong(*ptr);
-            PyDict_SetItemString(pTelemetry, key, val);
-            Py_DECREF(val);
+            if (val)
+            {
+                PyDict_SetItemString(pTelemetry, key, val);
+                Py_DECREF(val);
+            }
+            else
+            {
+                PyErr_Clear();
+            }
         }
     };
     auto add_uint16 = [&](const char *key, uint16_t *ptr)
@@ -490,17 +638,15 @@ PyObject *PythonEngine::buildTelemetryDict(const ControllerData &apmData, const 
         if (isValidPointer(ptr))
         {
             PyObject *val = PyLong_FromLong(*ptr);
-            PyDict_SetItemString(pTelemetry, key, val);
-            Py_DECREF(val);
-        }
-    };
-    auto add_uint64 = [&](const char *key, uint64_t *ptr)
-    {
-        if (isValidPointer(ptr))
-        {
-            PyObject *val = PyLong_FromUnsignedLongLong(*ptr);
-            PyDict_SetItemString(pTelemetry, key, val);
-            Py_DECREF(val);
+            if (val)
+            {
+                PyDict_SetItemString(pTelemetry, key, val);
+                Py_DECREF(val);
+            }
+            else
+            {
+                PyErr_Clear();
+            }
         }
     };
     auto add_bool = [&](const char *key, bool *ptr)
@@ -508,8 +654,15 @@ PyObject *PythonEngine::buildTelemetryDict(const ControllerData &apmData, const 
         if (isValidPointer(ptr))
         {
             PyObject *val = PyBool_FromLong(*ptr ? 1 : 0);
-            PyDict_SetItemString(pTelemetry, key, val);
-            Py_DECREF(val);
+            if (val)
+            {
+                PyDict_SetItemString(pTelemetry, key, val);
+                Py_DECREF(val);
+            }
+            else
+            {
+                PyErr_Clear();
+            }
         }
     };
     auto add_array = [&](const char *key, PyObject *listObj)
@@ -562,53 +715,82 @@ PyObject *PythonEngine::buildTelemetryDict(const ControllerData &apmData, const 
 
     // Broadcast received packets
     PyObject *pList = PyList_New(broadcastPackets.size());
-    for (size_t i = 0; i < broadcastPackets.size(); ++i)
+    if (pList)
     {
-        PyObject *pBytes = nullptr;
-        if (broadcastPackets[i].empty())
+        for (size_t i = 0; i < broadcastPackets.size(); ++i)
         {
-            pBytes = PyBytes_FromStringAndSize("", 0);
+            PyObject *pBytes = nullptr;
+            if (broadcastPackets[i].empty())
+            {
+                pBytes = PyBytes_FromStringAndSize("", 0);
+            }
+            else
+            {
+                pBytes = PyBytes_FromStringAndSize((const char *)broadcastPackets[i].data(), static_cast<Py_ssize_t>(broadcastPackets[i].size()));
+            }
+            if (!pBytes)
+            {
+                PyErr_Clear();
+                Py_INCREF(Py_None);
+                pBytes = Py_None;
+            }
+            PyList_SetItem(pList, i, pBytes);
         }
-        else
-        {
-            pBytes = PyBytes_FromStringAndSize((const char *)broadcastPackets[i].data(), broadcastPackets[i].size());
-        }
-        PyList_SetItem(pList, i, pBytes);
+        PyDict_SetItemString(pTelemetry, "BroadcastRecv", pList);
+        Py_DECREF(pList);
     }
-    PyDict_SetItemString(pTelemetry, "BroadcastRecv", pList);
-    Py_DECREF(pList);
+    else
+    {
+        PyErr_Clear();
+    }
 
     // Pack latest NPU detections
     std::vector<TrackedBox> latestDets = ProtocolSerializer::getLatestDetections();
     PyObject *pDetsList = PyList_New(latestDets.size());
-    for (size_t i = 0; i < latestDets.size(); ++i)
+    if (pDetsList)
     {
-        PyObject *pDetDict = PyDict_New();
-        
-        PyObject *pTrackId = PyLong_FromLong(latestDets[i].track_id);
-        PyObject *pClassId = PyLong_FromLong(latestDets[i].class_id);
-        PyObject *pConf = PyFloat_FromDouble(latestDets[i].confidence);
-        
-        PyObject *pBox = PyList_New(4);
-        PyList_SetItem(pBox, 0, PyLong_FromLong(latestDets[i].x1));
-        PyList_SetItem(pBox, 1, PyLong_FromLong(latestDets[i].y1));
-        PyList_SetItem(pBox, 2, PyLong_FromLong(latestDets[i].x2));
-        PyList_SetItem(pBox, 3, PyLong_FromLong(latestDets[i].y2));
-        
-        PyDict_SetItemString(pDetDict, "track_id", pTrackId);
-        PyDict_SetItemString(pDetDict, "class_id", pClassId);
-        PyDict_SetItemString(pDetDict, "confidence", pConf);
-        PyDict_SetItemString(pDetDict, "box", pBox);
-        
-        Py_DECREF(pTrackId);
-        Py_DECREF(pClassId);
-        Py_DECREF(pConf);
-        Py_DECREF(pBox);
-        
-        PyList_SetItem(pDetsList, i, pDetDict);
+        for (size_t i = 0; i < latestDets.size(); ++i)
+        {
+            PyObject *pDetDict = PyDict_New();
+            if (!pDetDict)
+            {
+                PyErr_Clear();
+                Py_INCREF(Py_None);
+                PyList_SetItem(pDetsList, i, Py_None);
+                continue;
+            }
+
+            PyObject *pTrackId = PyLong_FromLong(latestDets[i].track_id);
+            PyObject *pClassId = PyLong_FromLong(latestDets[i].class_id);
+            PyObject *pConf = PyFloat_FromDouble(latestDets[i].confidence);
+            PyObject *pBox = PyList_New(4);
+            if (pBox)
+            {
+                PyObject *b0 = PyLong_FromLong(latestDets[i].x1);
+                PyObject *b1 = PyLong_FromLong(latestDets[i].y1);
+                PyObject *b2 = PyLong_FromLong(latestDets[i].x2);
+                PyObject *b3 = PyLong_FromLong(latestDets[i].y2);
+                PyList_SetItem(pBox, 0, b0 ? b0 : (Py_INCREF(Py_None), Py_None));
+                PyList_SetItem(pBox, 1, b1 ? b1 : (Py_INCREF(Py_None), Py_None));
+                PyList_SetItem(pBox, 2, b2 ? b2 : (Py_INCREF(Py_None), Py_None));
+                PyList_SetItem(pBox, 3, b3 ? b3 : (Py_INCREF(Py_None), Py_None));
+                PyDict_SetItemString(pDetDict, "box", pBox);
+                Py_DECREF(pBox);
+            }
+            if (pTrackId) { PyDict_SetItemString(pDetDict, "track_id", pTrackId); Py_DECREF(pTrackId); }
+            if (pClassId) { PyDict_SetItemString(pDetDict, "class_id", pClassId); Py_DECREF(pClassId); }
+            if (pConf) { PyDict_SetItemString(pDetDict, "confidence", pConf); Py_DECREF(pConf); }
+            PyErr_Clear();
+
+            PyList_SetItem(pDetsList, i, pDetDict);
+        }
+        PyDict_SetItemString(pTelemetry, "detections", pDetsList);
+        Py_DECREF(pDetsList);
     }
-    PyDict_SetItemString(pTelemetry, "detections", pDetsList);
-    Py_DECREF(pDetsList);
+    else
+    {
+        PyErr_Clear();
+    }
 
     return pTelemetry;
 }
@@ -681,6 +863,12 @@ uint64_t PythonEngine::getDirectoryFingerprint() const
 
 bool PythonEngine::checkAndReloadPython(const ControllerData &apmData)
 {
+    // CRASH-07 fix: NEVER scan or hot-reload while armed (or when disarm state is unknown)
+    if (!isValidPointer(apmData._SYS_DISARMFlag) || !(*apmData._SYS_DISARMFlag))
+    {
+        return false;
+    }
+
     auto now = std::chrono::steady_clock::now();
     if (std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastCheckTime).count() < 500)
     {
@@ -773,7 +961,7 @@ bool PythonEngine::reloadModule()
     if (!compiledCode)
     {
         std::cerr << "[PythonEngine] Syntax check failed on " << m_scriptPath << "! Reload aborted:" << std::endl;
-        PyErr_Print();
+        safePrintPythonError("reload_compile");
         PyGILState_Release(gstate);
         return false;
     }
@@ -865,7 +1053,7 @@ bool PythonEngine::reloadModule()
     if (!reloaded)
     {
         std::cerr << "[PythonEngine] PyImport_ReloadModule failed:" << std::endl;
-        PyErr_Print();
+        safePrintPythonError("reload_module");
         // Restore function pointers from existing module reference if possible
         if (m_pythonModule)
         {
@@ -948,17 +1136,52 @@ bool PythonEngine::execute(const UserAppData &data, const std::vector<std::vecto
     // Ensure we hold the GIL when calling Python C APIs
     PyGILState_STATE gstate = PyGILState_Ensure();
 
-    // Pack telemetry and camera frame data
+    // Pack telemetry and camera frame data safely (CRASH-05: never pass NULL + non-zero size to PyBytes_FromStringAndSize)
     PyObject *pTelemetry = buildTelemetryDict(data.APMData, broadcastPackets);
-    PyObject *pFrameBytes = PyBytes_FromStringAndSize((const char *)data.cameraFrame.data, data.cameraFrame.size);
+    PyObject *pFrameBytes = nullptr;
+    if (data.cameraFrame.data != nullptr && data.cameraFrame.size > 0 && data.cameraFrame.size <= MAX_FRAME_BYTES)
+    {
+        pFrameBytes = PyBytes_FromStringAndSize((const char *)data.cameraFrame.data, static_cast<Py_ssize_t>(data.cameraFrame.size));
+    }
+    else
+    {
+        pFrameBytes = PyBytes_FromStringAndSize("", 0);
+    }
+
+    if (!pTelemetry || !pFrameBytes)
+    {
+        Py_XDECREF(pFrameBytes);
+        Py_XDECREF(pTelemetry);
+        PyErr_Clear();
+        PyGILState_Release(gstate);
+        return false;
+    }
 
     // Pass args (frame_bytes, width, height, pixfmt, telemetry)
     PyObject *pArgs = Py_BuildValue("(OiiiO)", pFrameBytes, data.cameraFrame.width, data.cameraFrame.height, data.cameraFrame.pixfmt, pTelemetry);
-
-    PyObject *pValue = PyObject_CallObject(g_pythonExchangeFunc, pArgs);
-    if (!pValue)
+    PyObject *pValue = nullptr;
+    if (pArgs)
     {
-        PyErr_Print();
+        pValue = PyObject_CallObject(g_pythonExchangeFunc, pArgs);
+        if (!pValue)
+        {
+            static auto s_lastErrPrint = std::chrono::steady_clock::time_point::min();
+            auto now = std::chrono::steady_clock::now();
+            if (s_lastErrPrint == std::chrono::steady_clock::time_point::min() ||
+                std::chrono::duration_cast<std::chrono::seconds>(now - s_lastErrPrint).count() >= 5)
+            {
+                s_lastErrPrint = now;
+                safePrintPythonError("execute");
+            }
+            else
+            {
+                PyErr_Clear();
+            }
+        }
+    }
+    else
+    {
+        PyErr_Clear();
     }
 
     Py_XDECREF(pFrameBytes);

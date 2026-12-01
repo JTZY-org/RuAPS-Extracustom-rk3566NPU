@@ -29,7 +29,6 @@ from typing import TYPE_CHECKING, Optional, List, Tuple
 import apm
 import color_detector
 import servo_controller
-import vcm_controller
 from protocol import (
     CmdID,
     FMT_ARM,
@@ -37,7 +36,7 @@ from protocol import (
     FMT_POS_REL_HORIZ,
     FMT_POS_VERT,
     FMT_GIMBAL_CONTROL,
-    FMT_VCM_FOCUS,
+    pack_motor_status,
 )
 
 if TYPE_CHECKING:
@@ -106,30 +105,6 @@ TRACK_RANGE_DEADZONE_PX = 16
 TRACK_RANGE_X_SIGN = -1
 RANGE_FEEDBACK_FMT = "<BBBhhHH"  # 11 bytes, little-endian. 0xFD 0x03
 
-# ------------------------------------------------------------------------------
-# OV5695 + DW9714 VCM. I2C /dev/i2c-4 @ 0x0C. DAC 0~1023.
-# Boot scan: once video runs, ~3s far(0) -> near(1023) -> infinity lock(280).
-# Scan runs in exchange (does not block init); cruise locks 280. Arm/disarm does not release force.
-# GCS D5 + int16 can retune temporarily; negative returns to infinity lock.
-# ------------------------------------------------------------------------------
-VCM_ENABLED = True
-VCM_INFINITY_DAC = vcm_controller.DEFAULT_INFINITY_DAC
-VCM_CRUISE_DAC = VCM_INFINITY_DAC  # legacy alias
-VCM_BOOT_FAR_DAC = vcm_controller.DEFAULT_BOOT_FAR_DAC      # far
-VCM_BOOT_NEAR_DAC = vcm_controller.DEFAULT_BOOT_NEAR_DAC    # near
-VCM_BOOT_STEP = vcm_controller.DEFAULT_BOOT_SCAN_STEP
-VCM_BOOT_STEP_INTERVAL_S = vcm_controller.DEFAULT_BOOT_STEP_INTERVAL_S
-VCM_BOOT_HOLD_S = vcm_controller.DEFAULT_BOOT_HOLD_S
-VCM_BOOT_START_DELAY_S = vcm_controller.DEFAULT_BOOT_START_DELAY_S
-VCM_BOOT_SCAN_LOOP = False  # one boot scan only
-# Boot-scan state machine: None not started; str = phase; "done" finished
-_VCM_BOOT_PHASE = None
-_VCM_BOOT_PHASE_T0 = 0.0
-_VCM_BOOT_NEXT_STEP_T = 0.0
-_VCM_BOOT_CUR = None
-_VCM_BOOT_LOOP_N = 0
-_VCM_BOOT_SCAN_T0 = 0.0
-
 # Fixed automation: gimbal test box. Horiz/vert/land/gimbal are ignored in this mode.
 # Throttle is PWM us. Header only exposes APMControllerServo(pin, PWM); motor pins are not documented.
 # Gimbal uses pin 4. Empty FIXED_MOTOR_PINS only tracks state; set_servo is not called.
@@ -158,6 +133,15 @@ _TRACK_LOG_DIVIDER = 0
 FIXED_MODE = False
 FIXED_YAW_ACCUM_DEG = 0.0
 FIXED_YAW_LAST_T = None
+
+# Real-time motor telemetry (0xFD 0x04, cmd31-motor-telemetry v1).
+# Quadrotor ESC outputs map to ef_channel_raw[0..3]; pin 4 is reserved for gimbal servo.
+MOTOR_TELEMETRY_ENABLED = True
+MOTOR_TELEMETRY_COUNT = 4
+MOTOR_TELEMETRY_INTERVAL_S = 0.125  # 8 Hz (contract: 5~10 Hz, GCS timeout 1000 ms)
+_MOTOR_TELEMETRY_LAST_T: Optional[float] = None
+_LAST_EXCHANGE_ERR_LOG_T: float = 0.0
+_EXCHANGE_ERR_SUPPRESSED: int = 0
 FIXED_RAMP_START = None
 FIXED_THROTTLE_PWM = FIXED_THROTTLE_FROM
 _FIXED_PIN_WARNED = False
@@ -174,17 +158,8 @@ def init(width: int, height: int, pixfmt: int) -> int:
     :param height: Image height
     :param pixfmt: Image pixel format (V4L2 format code)
     """
-    global _VCM_BOOT_PHASE
     _ensure_utf8_stdio()
     print(f"[Python] init() called: width={width}, height={height}, pixfmt={pixfmt}")
-    if VCM_ENABLED:
-        # init only arms the scan: run after exchange/video starts so it matches console behavior.
-        vcm_controller.g_vcm_controller.cruise_dac = int(VCM_INFINITY_DAC)
-        _VCM_BOOT_PHASE = "pending"
-        print(
-            f"[Python] VCM boot-scan armed: far={VCM_BOOT_FAR_DAC} "
-            f"near={VCM_BOOT_NEAR_DAC} lock={VCM_INFINITY_DAC} (wait exchange)"
-        )
     return 0
 
 
@@ -383,6 +358,36 @@ def _push_track_feedback(flags: int, turn: int, speed: int, axis: int, error_px:
     apm.push_broadcast(packet)
 
 
+def _maybe_push_motor_telemetry(telemetry: Optional['TelemetryData'], now: float) -> None:
+    """
+    Emit 0xFD 0x04 real-time motor status at ~8 Hz regardless of arm/track/mode state.
+    sys_disarm_flag: True = DISARMED, False = ARMED (inverted to armed bit0).
+    """
+    global _MOTOR_TELEMETRY_LAST_T
+    if not MOTOR_TELEMETRY_ENABLED:
+        return
+    if _MOTOR_TELEMETRY_LAST_T is not None and (now - _MOTOR_TELEMETRY_LAST_T) < MOTOR_TELEMETRY_INTERVAL_S:
+        return
+
+    armed = bool(telemetry and (telemetry.get("sys_disarm_flag") is False))
+    ef_raw = telemetry.get("ef_channel_raw") if telemetry else None
+    if isinstance(ef_raw, list) and len(ef_raw) >= MOTOR_TELEMETRY_COUNT:
+        channel_slice = ef_raw[:MOTOR_TELEMETRY_COUNT]
+        data_valid = any(v is not None for v in channel_slice)
+        pwms = [v if v is not None else 0 for v in channel_slice]
+    else:
+        data_valid = False
+        pwms = [0] * MOTOR_TELEMETRY_COUNT
+
+    packet = pack_motor_status(armed, data_valid, pwms)
+    try:
+        apm.push_broadcast(packet)
+        _MOTOR_TELEMETRY_LAST_T = now
+    except Exception:
+        # Ignore transient null pushBroadcastData callback
+        pass
+
+
 def _set_fixed_mode(enabled: bool) -> None:
     """E0 01 / E0 00. When enabled, clear position loops and landing; yaw travel restarts at 0."""
     global FIXED_MODE, FIXED_YAW_ACCUM_DEG, FIXED_YAW_LAST_T
@@ -554,165 +559,6 @@ def _stop_person_track(reason: str, always_zero_speed: bool) -> None:
         sys.stdout.flush()
 
 
-def _vcm_log(msg: str) -> None:
-    """VCM log helper: safe from both init and exchange."""
-    try:
-        sys.stdout.write("\n" + msg + "\n")
-        sys.stdout.flush()
-    except Exception:
-        print(msg)
-
-
-def _vcm_boot_scan_tick() -> None:
-    """
-    Advance boot scan from the video frame callback: ~3s far -> near -> infinity lock (once).
-    """
-    global _VCM_BOOT_PHASE, _VCM_BOOT_PHASE_T0, _VCM_BOOT_NEXT_STEP_T
-    global _VCM_BOOT_CUR, _VCM_BOOT_LOOP_N, _VCM_BOOT_SCAN_T0
-    if not VCM_ENABLED or _VCM_BOOT_PHASE is None or _VCM_BOOT_PHASE == "done":
-        return
-
-    now = time.monotonic()
-    vcm = vcm_controller.g_vcm_controller
-    step = max(1, int(VCM_BOOT_STEP))
-    interval = float(VCM_BOOT_STEP_INTERVAL_S)
-    hold_s = float(VCM_BOOT_HOLD_S)
-    start_delay = float(VCM_BOOT_START_DELAY_S)
-
-    def _write(dac: int) -> bool:
-        global _VCM_BOOT_CUR
-        ok = vcm.set_focus(int(dac))
-        if ok:
-            _VCM_BOOT_CUR = int(dac)
-        return ok
-
-    def _step_toward(target: int) -> bool:
-        """True when target has been reached."""
-        global _VCM_BOOT_NEXT_STEP_T, _VCM_BOOT_CUR
-        if _VCM_BOOT_CUR is None:
-            rb = vcm.get_focus()
-            _VCM_BOOT_CUR = int(rb) if rb is not None else int(VCM_INFINITY_DAC)
-        if now < _VCM_BOOT_NEXT_STEP_T:
-            return _VCM_BOOT_CUR == int(target)
-        if _VCM_BOOT_CUR == int(target):
-            return True
-        if _VCM_BOOT_CUR < target:
-            nxt = min(int(target), _VCM_BOOT_CUR + step)
-        else:
-            nxt = max(int(target), _VCM_BOOT_CUR - step)
-        _write(nxt)
-        _VCM_BOOT_NEXT_STEP_T = now + interval
-        return nxt == int(target)
-
-    if _VCM_BOOT_PHASE == "pending":
-        _VCM_BOOT_PHASE = "delay"
-        _VCM_BOOT_PHASE_T0 = now
-        _vcm_log(
-            f"[Python] VCM boot-scan armed ~{vcm_controller.DEFAULT_BOOT_SCAN_S:.1f}s "
-            f"far={VCM_BOOT_FAR_DAC} near={VCM_BOOT_NEAR_DAC} lock={VCM_INFINITY_DAC}"
-        )
-        return
-
-    if _VCM_BOOT_PHASE == "delay":
-        if now - _VCM_BOOT_PHASE_T0 < start_delay:
-            return
-        _VCM_BOOT_LOOP_N = 1
-        _VCM_BOOT_SCAN_T0 = now
-        _vcm_log(
-            f"[Python] VCM boot-scan start "
-            f"far={VCM_BOOT_FAR_DAC} near={VCM_BOOT_NEAR_DAC} lock={VCM_INFINITY_DAC}"
-        )
-        _VCM_BOOT_PHASE = "to_far"
-        _VCM_BOOT_NEXT_STEP_T = 0.0
-        return
-
-    if _VCM_BOOT_PHASE == "to_far":
-        if _step_toward(int(VCM_BOOT_FAR_DAC)):
-            rb = vcm.get_focus()
-            _vcm_log(f"[Python] VCM boot-scan far target={VCM_BOOT_FAR_DAC} readback={rb}")
-            _VCM_BOOT_PHASE = "hold_far"
-            _VCM_BOOT_PHASE_T0 = now
-        return
-
-    if _VCM_BOOT_PHASE == "hold_far":
-        if now - _VCM_BOOT_PHASE_T0 >= hold_s:
-            _VCM_BOOT_PHASE = "to_near"
-            _VCM_BOOT_NEXT_STEP_T = 0.0
-        return
-
-    if _VCM_BOOT_PHASE == "to_near":
-        if _step_toward(int(VCM_BOOT_NEAR_DAC)):
-            rb = vcm.get_focus()
-            _vcm_log(f"[Python] VCM boot-scan near target={VCM_BOOT_NEAR_DAC} readback={rb}")
-            _VCM_BOOT_PHASE = "hold_near"
-            _VCM_BOOT_PHASE_T0 = now
-        return
-
-    if _VCM_BOOT_PHASE == "hold_near":
-        if now - _VCM_BOOT_PHASE_T0 >= hold_s:
-            _VCM_BOOT_PHASE = "to_lock"
-            _VCM_BOOT_NEXT_STEP_T = 0.0
-        return
-
-    if _VCM_BOOT_PHASE == "to_lock":
-        if _step_toward(int(VCM_INFINITY_DAC)):
-            rb = vcm.get_focus()
-            vcm.cruise_dac = int(VCM_INFINITY_DAC)
-            elapsed = now - _VCM_BOOT_SCAN_T0 if _VCM_BOOT_SCAN_T0 else 0.0
-            _vcm_log(
-                f"[Python] VCM boot-scan done {elapsed:.2f}s "
-                f"lock={VCM_INFINITY_DAC} readback={rb}"
-            )
-            _VCM_BOOT_PHASE = "done"
-        return
-
-
-def _vcm_hold_infinity(reason: str) -> None:
-    """Infinity + bias-current force-lock. On failure log only; do not raise into exchange."""
-    if not VCM_ENABLED:
-        return
-    vcm_controller.g_vcm_controller.cruise_dac = int(VCM_INFINITY_DAC)
-    ok = vcm_controller.g_vcm_controller.apply_infinity_lock(smooth=True)
-    rb = vcm_controller.g_vcm_controller.get_focus() if ok else None
-    msg = f"[Python] VCM infinity-lock ({reason}) DAC={VCM_INFINITY_DAC}"
-    if rb is not None:
-        msg += f" readback={rb}"
-    if not ok:
-        msg += " failed"
-    _vcm_log(msg)
-
-
-def _vcm_hold_cruise(reason: str) -> None:
-    """Legacy alias for infinity force-lock."""
-    _vcm_hold_infinity(reason)
-
-
-def _try_apply_vcm_focus(packet: bytes) -> bool:
-    """D5 + int16. dac>=0 writes absolute position; negative returns to infinity lock."""
-    size = struct.calcsize(FMT_VCM_FOCUS)
-    if len(packet) < size:
-        return False
-    cmd, dac = struct.unpack(FMT_VCM_FOCUS, packet[:size])
-    if cmd != CmdID.VCM_FOCUS:
-        return False
-    if not VCM_ENABLED:
-        sys.stdout.write("\n[Python] VCM ignored: VCM_ENABLED is False\n")
-        sys.stdout.flush()
-        return True
-    if dac < 0:
-        _vcm_hold_infinity("D5 infinity")
-        return True
-    ok = vcm_controller.g_vcm_controller.set_focus_smooth(int(dac))
-    rb = vcm_controller.g_vcm_controller.get_focus()
-    sys.stdout.write(
-        f"\n[Python] VCM D5 set DAC={int(dac)}"
-        + (f" readback={rb}" if rb is not None else "")
-        + (" ok\n" if ok else " failed\n")
-    )
-    sys.stdout.flush()
-    return True
-
-
 def _stop_track_if_just_locked(telemetry: Optional['TelemetryData']) -> None:
     """RC disarm may arrive without CB/CC. Stop track only on the unlock->lock edge."""
     global LAST_DISARM_FLAG
@@ -728,10 +574,6 @@ def _stop_track_if_just_locked(telemetry: Optional['TelemetryData']) -> None:
         _stop_range_hold("disarm flag", always_zero_speed=True)
         if FIXED_MODE:
             _release_fixed_throttle()
-        # Stay at infinity force-lock while disarmed; do not write DAC 0.
-        _vcm_hold_infinity("disarm flag")
-    elif LAST_DISARM_FLAG is True and not locked:
-        _vcm_hold_infinity("arm flag")
     LAST_DISARM_FLAG = locked
 
 
@@ -837,16 +679,6 @@ def process_person_track(width: int, telemetry: Optional['TelemetryData']) -> No
             range_flags |= 0x08
         ref_px = int(round(RANGE_HOLD_REF_PX)) if RANGE_HOLD_REF_PX else 0
         _push_range_feedback(range_flags, x_cm_s if range_ready else 0, size_err, ref_px, side_px)
-
-    _TRACK_LOG_DIVIDER += 1
-    if _TRACK_LOG_DIVIDER >= 30:
-        _TRACK_LOG_DIVIDER = 0
-        who = "none" if not used_box else f"id={person.get('track_id')}"
-        sys.stdout.write(
-            f"[Python] track {who} turn={turn} err={error_px} "
-            f"yaw={yaw_rate if commanded else 0} deg/s x={x_cm_s} cm/s commanded={int(commanded)}\n"
-        )
-        sys.stdout.flush()
 
 
 def _pan_signs_ready() -> Tuple[bool, int, int]:
@@ -1192,17 +1024,6 @@ def process_flight_follow(width: int, height: int, telemetry: Optional['Telemetr
         ref_px = int(round(RANGE_HOLD_REF_PX)) if RANGE_HOLD_REF_PX else 0
         _push_range_feedback(range_flags, x_cm_s if range_ready else 0, size_err, ref_px, side_px)
 
-    _TRACK_LOG_DIVIDER += 1
-    if _TRACK_LOG_DIVIDER >= 30:
-        _TRACK_LOG_DIVIDER = 0
-        who = "none" if not used_box else f"id={person.get('track_id')}"
-        sys.stdout.write(
-            f"[Python] follow {who} pan={pan} vert={vert} "
-            f"err=({err_x},{err_y}) x={x_cm_s} y={y_cm_s} z={z_cm_s} cm/s "
-            f"commanded={int(commanded)}\n"
-        )
-        sys.stdout.flush()
-
 
 def handle_broadcast_packets(packets: List[bytes], telemetry: Optional['TelemetryData']) -> None:
     """
@@ -1214,16 +1035,10 @@ def handle_broadcast_packets(packets: List[bytes], telemetry: Optional['Telemetr
     other_packets = []
     for p in packets:
         if FIXED_MODE and len(p) >= 2 and p[0] == 0x00 and p[1] == CmdID.GIMBAL_CONTROL:
-            sys.stdout.write(f"\n[Python] Gimbal ignored in fixed-box mode raw={p.hex()}\n")
-            sys.stdout.flush()
             continue
         if _try_apply_gimbal_control(p):
             continue
         other_packets.append(p)
-
-    if other_packets:
-        sys.stdout.write(f"\n[Python] BroadcastRecv Packets: {[p.hex() for p in other_packets]}\n")
-        sys.stdout.flush()
 
     cur_x, cur_y, cur_alt, cur_yaw = get_current_nav(telemetry)
 
@@ -1242,7 +1057,6 @@ def handle_broadcast_packets(packets: List[bytes], telemetry: Optional['Telemetr
                     sys.stdout.flush()
                     apm.arm()
                     _begin_fixed_throttle_ramp()
-                    _vcm_hold_infinity("arm cmd")
                 elif action == 0:
                     sys.stdout.write(f"\n[Python] Received {cmd_id:02X} 00: Disarming flight controller and setting speed to 0\n")
                     sys.stdout.flush()
@@ -1253,8 +1067,6 @@ def handle_broadcast_packets(packets: List[bytes], telemetry: Optional['Telemetr
                     _stop_range_hold("disarm cmd", always_zero_speed=True)
                     if FIXED_MODE:
                         _release_fixed_throttle()
-                    # Stay at infinity force-lock while disarmed; do not drop to DAC 0.
-                    _vcm_hold_infinity("disarm cmd")
 
         # 2. Standalone Speed Landing (B0 / B1)
         elif cmd_id in (CmdID.LAND, CmdID.LAND_ALT):
@@ -1396,19 +1208,15 @@ def handle_broadcast_packets(packets: List[bytes], telemetry: Optional['Telemetr
             else:
                 sys.stdout.write(f"\n[Python] D4 toggle ignored: raw={p.hex()}\n")
                 sys.stdout.flush()
-        elif cmd_id == CmdID.VCM_FOCUS:
-            if not _try_apply_vcm_focus(p):
-                sys.stdout.write(f"\n[Python] D5 packet too short: len={len(p)} raw={p.hex()}\n")
-                sys.stdout.flush()
+        elif cmd_id == 0xD5:
+            # Legacy VCM command safely ignored (VCM control removed)
+            continue
         elif cmd_id == CmdID.FIXED_BOX and len(p) == 2:
             # Real flight follow does not use fixed automation. E0 stays off; 1000->1200 throttle ramp will not start.
-            sys.stdout.write(
-                f"\n[Python] E0 ignored, fixed-box mode is not used raw={p.hex()}\n"
-            )
-            sys.stdout.flush()
+            continue
         else:
-            sys.stdout.write(f"\n[Python] Unhandled cmd=0x{cmd_id:02X} raw={p.hex()} len={len(p)}\n")
-            sys.stdout.flush()
+            # Silently ignore unknown/unhandled packets to prevent log spam
+            continue
 
 
 def process_position_control(telemetry: Optional['TelemetryData']) -> None:
@@ -1497,9 +1305,6 @@ def exchange(frame_bytes: bytes, width: int, height: int, pixfmt: int, telemetry
     if height and height > 0:
         LAST_FRAME_HEIGHT = int(height)
 
-    # 0. Video is running: advance boot far/near scan like the console (does not block init)
-    _vcm_boot_scan_tick()
-
     # 1. Calling interval & FPS measurement
     if LAST_CALL_TIME is not None:
         SUM_INTERVAL += (start_time - LAST_CALL_TIME)
@@ -1543,33 +1348,36 @@ def exchange(frame_bytes: bytes, width: int, height: int, pixfmt: int, telemetry
     elif FLIGHT_FOLLOW_ENABLED or RANGE_HOLD_ENABLED:
         process_flight_follow(width, height, telemetry)
 
+    # 7.5. Real-time motor telemetry (0xFD 0x04) at ~8 Hz (active in all states: armed/disarmed, track on/off)
+    _maybe_push_motor_telemetry(telemetry, start_time)
+
     # 8. Computer Vision & Frame Processing
+    global _LAST_EXCHANGE_ERR_LOG_T, _EXCHANGE_ERR_SUPPRESSED
     try:
         FRAME_COUNTER += 1
 
-        target_x, target_y, target_area = -1, -1, 0.0
         if frame_bytes and width > 0 and height > 0:
-            target_x, target_y, target_area = color_detector.detect_red_target(frame_bytes, width, height)
+            color_detector.detect_red_target(frame_bytes, width, height)
 
         latency = time.perf_counter() - start_time
         SUM_LATENCY += latency
 
-        # Print statistics every 30 frames
         if FRAME_COUNTER % 30 == 0:
-            avg_latency_ms = (SUM_LATENCY / 30.0) * 1000.0
-            avg_fps = 30.0 / SUM_INTERVAL if SUM_INTERVAL > 0 else 0.0
-
-            # Reset accumulators
             SUM_LATENCY = 0.0
             SUM_INTERVAL = 0.0
 
-            if target_x != -1:
-                sys.stdout.write(f"[Python] Red target: X={target_x}, Y={target_y}, Area={target_area:.1f} | Latency={avg_latency_ms:.2f}ms, FPS={avg_fps:.1f}\n")
-                sys.stdout.flush()
-
     except Exception as e:
-        import traceback
-        sys.stdout.write(f"\n[Python Error] Exception in exchange: {e}\n")
-        traceback.print_exc()
+        now_err = time.perf_counter()
+        if (now_err - _LAST_EXCHANGE_ERR_LOG_T) >= 5.0:
+            import traceback
+            suppressed = _EXCHANGE_ERR_SUPPRESSED
+            _EXCHANGE_ERR_SUPPRESSED = 0
+            _LAST_EXCHANGE_ERR_LOG_T = now_err
+            suffix = f" (+{suppressed} suppressed)" if suppressed else ""
+            sys.stdout.write(f"\n[Python Error] Exception in exchange{suffix}: {e}\n")
+            traceback.print_exc()
+            sys.stdout.flush()
+        else:
+            _EXCHANGE_ERR_SUPPRESSED += 1
 
     return 0

@@ -130,13 +130,25 @@ int init_yolov8_model(const char *model_path, rknn_app_context_t *app_ctx) {
 
     app_ctx->io_num = io_num;
     app_ctx->input_attrs = (rknn_tensor_attr *)malloc(io_num.n_input * sizeof(rknn_tensor_attr));
-    memcpy(app_ctx->input_attrs, input_attrs, io_num.n_input * sizeof(rknn_tensor_attr));
     app_ctx->output_attrs = (rknn_tensor_attr *)malloc(io_num.n_output * sizeof(rknn_tensor_attr));
-    memcpy(app_ctx->output_attrs, output_attrs, io_num.n_output * sizeof(rknn_tensor_attr));
-
     app_ctx->input_native_attrs = (rknn_tensor_attr *)malloc(io_num.n_input * sizeof(rknn_tensor_attr));
-    memcpy(app_ctx->input_native_attrs, input_native_attrs, io_num.n_input * sizeof(rknn_tensor_attr));
     app_ctx->output_native_attrs = (rknn_tensor_attr *)malloc(io_num.n_output * sizeof(rknn_tensor_attr));
+    if (!app_ctx->input_attrs || !app_ctx->output_attrs ||
+        !app_ctx->input_native_attrs || !app_ctx->output_native_attrs) {
+        printf("malloc tensor attrs fail!\n");
+        free(app_ctx->input_attrs);
+        free(app_ctx->output_attrs);
+        free(app_ctx->input_native_attrs);
+        free(app_ctx->output_native_attrs);
+        app_ctx->input_attrs = NULL;
+        app_ctx->output_attrs = NULL;
+        app_ctx->input_native_attrs = NULL;
+        app_ctx->output_native_attrs = NULL;
+        return -1;
+    }
+    memcpy(app_ctx->input_attrs, input_attrs, io_num.n_input * sizeof(rknn_tensor_attr));
+    memcpy(app_ctx->output_attrs, output_attrs, io_num.n_output * sizeof(rknn_tensor_attr));
+    memcpy(app_ctx->input_native_attrs, input_native_attrs, io_num.n_input * sizeof(rknn_tensor_attr));
     memcpy(app_ctx->output_native_attrs, output_native_attrs, io_num.n_output * sizeof(rknn_tensor_attr));
 
     if (input_attrs[0].fmt == RKNN_TENSOR_NCHW) {
@@ -306,10 +318,20 @@ int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img, obj
         if (app_ctx->is_quant) {
             outputs[i].size = app_ctx->output_native_attrs[i].n_elems * sizeof(int8_t);
             outputs[i].buf = (int8_t *)malloc(outputs[i].size);
+            if (outputs[i].buf == NULL) {
+                printf("malloc output buffer %u fail!\n", i);
+                ret = -1;
+                goto out;
+            }
             if (app_ctx->output_native_attrs[i].fmt == RKNN_TENSOR_NC1HWC2) {
                 // NPU memory is uncached. Copying it to a cacheable CPU memory first via block memcpy
                 // avoids massive CPU cache-miss stalls when reading strided NC1HWC2 bytes.
                 int8_t *cached_temp = (int8_t *)malloc(outputs[i].size);
+                if (cached_temp == NULL) {
+                    printf("malloc cached_temp %u fail!\n", i);
+                    ret = -1;
+                    goto out;
+                }
                 memcpy(cached_temp, app_ctx->output_mems[i]->virt_addr, outputs[i].size);
                 
                 NC1HWC2_i8_to_NCHW_i8(cached_temp, (int8_t *)outputs[i].buf,
@@ -321,6 +343,7 @@ int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img, obj
             }
         } else {
             printf("Currently zero copy does not support fp16!\n");
+            ret = -1;
             goto out;
         }
     }
@@ -331,17 +354,13 @@ int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img, obj
     post_process(app_ctx, outputs, &letter_box, box_conf_threshold, nms_threshold, od_results);
     t_post_process = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - start_time).count();
 
-    for (int i = 0; i < app_ctx->io_num.n_output; i++) {
-        free(outputs[i].buf);
+out:
+    for (uint32_t i = 0; i < app_ctx->io_num.n_output; i++) {
+        if (outputs[i].buf != NULL) {
+            free(outputs[i].buf);
+            outputs[i].buf = NULL;
+        }
     }
 
-    // Print stats every frame to avoid waiting at low FPS
-    static int frame_count = 0;
-    // if (++frame_count % 1 == 0) {
-        // printf("[Profiling Zero-Copy] letterbox+copy: %.2f ms | rknn_run: %.2f ms | layout_cvt: %.2f ms | post_process: %.2f ms\n",
-    //            t_letterbox, t_run, t_layout_cvt, t_post_process);
-    // }
-
-out:
     return ret;
 }

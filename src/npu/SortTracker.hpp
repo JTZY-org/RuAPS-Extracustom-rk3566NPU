@@ -60,7 +60,7 @@ inline void nv12_to_rgb(uint8_t y_val, uint8_t u_val, uint8_t v_val, uint8_t &r,
 
 // Extract average HSV of a bounding box from NV12 data using "Focus Center Method" (center contraction)
 inline HSV get_box_average_hsv(const yolo_det_t& box, const uint8_t* nv12_data, int img_w, int img_h) {
-    if (!nv12_data) return {0, 0, 0};
+    if (!nv12_data || img_w < 2 || img_h < 2) return {0, 0, 0};
 
     // 1. Calculate boundaries of the box
     int x1 = std::max(0, box.x1);
@@ -68,14 +68,16 @@ inline HSV get_box_average_hsv(const yolo_det_t& box, const uint8_t* nv12_data, 
     int x2 = std::min(img_w - 1, box.x2);
     int y2 = std::min(img_h - 1, box.y2);
 
+    if (x1 > x2 || y1 > y2) return {0, 0, 0};
+
     int box_w = x2 - x1;
     int box_h = y2 - y1;
 
     // 2. Shrink to center 50% region to filter out background noise
-    int sx1 = x1 + box_w * 0.25f;
-    int sy1 = y1 + box_h * 0.25f;
-    int sx2 = x2 - box_w * 0.25f;
-    int sy2 = y2 - box_h * 0.25f;
+    int sx1 = x1 + static_cast<int>(box_w * 0.25f);
+    int sy1 = y1 + static_cast<int>(box_h * 0.25f);
+    int sx2 = x2 - static_cast<int>(box_w * 0.25f);
+    int sy2 = y2 - static_cast<int>(box_h * 0.25f);
 
     // Ensure we have a valid region size
     if (sx2 < sx1) std::swap(sx1, sx2);
@@ -88,16 +90,21 @@ inline HSV get_box_average_hsv(const yolo_det_t& box, const uint8_t* nv12_data, 
     int step_x = std::max(1, (sx2 - sx1) / 5);
     int step_y = std::max(1, (sy2 - sy1) / 5);
 
-    int uv_offset = img_w * img_h;
+    const size_t y_plane_size = static_cast<size_t>(img_w) * static_cast<size_t>(img_h);
+    const size_t total_nv12_bytes = y_plane_size * 3 / 2;
 
     for (int y = sy1; y <= sy2; y += step_y) {
         for (int x = sx1; x <= sx2; x += step_x) {
+            const size_t y_index = static_cast<size_t>(y) * static_cast<size_t>(img_w) + static_cast<size_t>(x);
+            const size_t uv_index = y_plane_size + static_cast<size_t>(y / 2) * static_cast<size_t>(img_w) + static_cast<size_t>(x / 2) * 2;
+            if (y_index >= y_plane_size || uv_index + 1 >= total_nv12_bytes) {
+                continue;
+            }
+
             // Read Y value
-            uint8_t y_val = nv12_data[y * img_w + x];
+            uint8_t y_val = nv12_data[y_index];
 
             // Read U/V values (NV12 format: U and V are interleaved in the second plane)
-            // U/V are sub-sampled 2x2, so we find U/V block at (y/2, x/2)
-            int uv_index = uv_offset + (y / 2) * img_w + (x / 2) * 2;
             uint8_t u_val = nv12_data[uv_index];
             uint8_t v_val = nv12_data[uv_index + 1];
 
@@ -389,7 +396,9 @@ public:
         // 5. Create new trackers for unmatched detections
         for (size_t d = 0; d < detections.size(); ++d) {
             if (!matched_detections[d]) {
-                trackers.push_back(KalmanBoxTracker(next_id++, detections[d], nv12_data, img_w, img_h));
+                int assigned_id = next_id++;
+                if (next_id > 65535) next_id = 1;
+                trackers.push_back(KalmanBoxTracker(assigned_id, detections[d], nv12_data, img_w, img_h));
             }
         }
 

@@ -18,8 +18,8 @@ public:
 
     bool isBusy() const;
 
-    // Direct NPU trigger with zero-copy forwarding
-    bool detectAsync(const uint8_t *frameData, int width, int height, yolo_npu_callback_t callback);
+    // Direct NPU trigger with zero-copy forwarding and explicit buffer size check
+    bool detectAsync(const uint8_t *frameData, size_t dataSize, int width, int height, yolo_npu_callback_t callback);
 
     const std::string &getLabel(int clsId) const;
 

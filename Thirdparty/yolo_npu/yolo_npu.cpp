@@ -29,12 +29,11 @@ struct YoloNpuHandle {
     rknn_app_context_t rknn_ctx[2];
     std::thread worker_threads[2];
     bool worker_busy[2];
+    bool worker_running[2];
     int worker_buffer_idx[2];
-    std::atomic<bool> worker_running[2];
     yolo_npu_callback_t worker_callbacks[2];
-    std::mutex worker_mutex[2];
+    std::mutex state_mutex;
     std::condition_variable worker_cv[2];
-    std::mutex scheduler_mutex;
 
     uint8_t* frame_buffers[3];
     size_t frame_buffer_size;
@@ -43,67 +42,101 @@ struct YoloNpuHandle {
     int write_buffer_idx;
 
     void worker_thread_func(int id) {
-        while (worker_running[id]) {
-            // Block until worker is marked busy
+        while (true) {
+            int bufIdx = -1;
+            uint8_t* bufPtr = nullptr;
+            int localWidth = 0;
+            int localHeight = 0;
+            size_t localBufSize = 0;
+            yolo_npu_callback_t callback;
+
             {
-                std::unique_lock<std::mutex> lock(worker_mutex[id]);
+                std::unique_lock<std::mutex> lock(state_mutex);
                 worker_cv[id].wait(lock, [this, id] { return worker_busy[id] || !worker_running[id]; });
                 if (!worker_running[id]) {
                     break;
                 }
-            }
-
-            int bufIdx = -1;
-            yolo_npu_callback_t callback;
-
-            {
-                std::lock_guard<std::mutex> lock(scheduler_mutex);
                 bufIdx = worker_buffer_idx[id];
-                callback = worker_callbacks[id];
-            }
-
-            if (bufIdx != -1 && frame_buffers[bufIdx] != nullptr) {
-                image_buffer_t img {};
-                img.width = frame_width;
-                img.height = frame_height;
-                img.height_stride = img.height;
-                img.format = IMAGE_FORMAT_YUV420SP_NV12;
-                img.size = static_cast<int>(frame_buffer_size);
-                img.fd = -1;
-                img.virt_addr = frame_buffers[bufIdx];
-                img.width_stride = frame_width;
-
-                object_detect_result_list od_results {};
-                if (inference_yolov8_model(&rknn_ctx[id], &img, &od_results) == 0) {
-                    if (callback) {
-                        yolo_image_info_t info;
-                        std::memset(&info, 0, sizeof(info));
-                        info.data = frame_buffers[bufIdx];
-                        info.width = frame_width;
-                        info.height = frame_height;
-                        info.count = od_results.count;
-                        if (info.count > 128) info.count = 128;
-
-                        for (int i = 0; i < info.count; i++) {
-                            object_detect_result* det = &od_results.results[i];
-                            info.detections[i].x1 = det->box.left;
-                            info.detections[i].y1 = det->box.top;
-                            info.detections[i].x2 = det->box.right;
-                            info.detections[i].y2 = det->box.bottom;
-                            info.detections[i].cls_id = det->cls_id;
-                            info.detections[i].prob = det->prop;
-                        }
-                        callback(info);
-                    }
-                } else {
-                    std::cerr << "[yolo_npu] Worker " << id << " YOLO detect failed" << std::endl;
+                if (bufIdx >= 0 && bufIdx < 3) {
+                    bufPtr = frame_buffers[bufIdx];
                 }
+                localWidth = frame_width;
+                localHeight = frame_height;
+                localBufSize = frame_buffer_size;
+                callback = std::move(worker_callbacks[id]);
             }
 
-            // Mark worker as idle under scheduler mutex
-            {
-                std::lock_guard<std::mutex> lock(scheduler_mutex);
-                worker_busy[id] = false;
+            // RAII guard ensures worker_busy[id] is ALWAYS reset even if an exception is thrown
+            struct BusyResetGuard {
+                YoloNpuHandle* self;
+                int wid;
+                ~BusyResetGuard() {
+                    std::lock_guard<std::mutex> lock(self->state_mutex);
+                    self->worker_busy[wid] = false;
+                }
+            } busyGuard{this, id};
+
+            try {
+                if (bufPtr != nullptr && localWidth >= 2 && localHeight >= 2 && localBufSize > 0) {
+                    image_buffer_t img {};
+                    img.width = localWidth;
+                    img.height = localHeight;
+                    img.height_stride = localHeight;
+                    img.format = IMAGE_FORMAT_YUV420SP_NV12;
+                    img.size = static_cast<int>(localBufSize);
+                    img.fd = -1;
+                    img.virt_addr = bufPtr;
+                    img.width_stride = localWidth;
+
+                    object_detect_result_list od_results {};
+                    if (inference_yolov8_model(&rknn_ctx[id], &img, &od_results) == 0) {
+                        if (callback) {
+                            yolo_image_info_t info;
+                            std::memset(&info, 0, sizeof(info));
+                            info.data = bufPtr;
+                            info.width = localWidth;
+                            info.height = localHeight;
+                            info.count = od_results.count;
+                            if (info.count < 0) info.count = 0;
+                            if (info.count > 128) info.count = 128;
+
+                            for (int i = 0; i < info.count; i++) {
+                                object_detect_result* det = &od_results.results[i];
+                                info.detections[i].x1 = det->box.left;
+                                info.detections[i].y1 = det->box.top;
+                                info.detections[i].x2 = det->box.right;
+                                info.detections[i].y2 = det->box.bottom;
+                                info.detections[i].cls_id = det->cls_id;
+                                info.detections[i].prob = det->prop;
+                            }
+                            callback(info);
+                        }
+                    } else {
+                        static std::chrono::steady_clock::time_point s_lastDetectErr = std::chrono::steady_clock::time_point::min();
+                        auto now = std::chrono::steady_clock::now();
+                        if (s_lastDetectErr == std::chrono::steady_clock::time_point::min() ||
+                            std::chrono::duration_cast<std::chrono::seconds>(now - s_lastDetectErr).count() >= 5) {
+                            s_lastDetectErr = now;
+                            std::cerr << "[yolo_npu] Worker " << id << " YOLO detect failed" << std::endl;
+                        }
+                    }
+                }
+            } catch (const std::exception& e) {
+                static std::chrono::steady_clock::time_point s_lastExcErr = std::chrono::steady_clock::time_point::min();
+                auto now = std::chrono::steady_clock::now();
+                if (s_lastExcErr == std::chrono::steady_clock::time_point::min() ||
+                    std::chrono::duration_cast<std::chrono::seconds>(now - s_lastExcErr).count() >= 5) {
+                    s_lastExcErr = now;
+                    std::cerr << "[yolo_npu] Worker " << id << " exception: " << e.what() << std::endl;
+                }
+            } catch (...) {
+                static std::chrono::steady_clock::time_point s_lastUnkErr = std::chrono::steady_clock::time_point::min();
+                auto now = std::chrono::steady_clock::now();
+                if (s_lastUnkErr == std::chrono::steady_clock::time_point::min() ||
+                    std::chrono::duration_cast<std::chrono::seconds>(now - s_lastUnkErr).count() >= 5) {
+                    s_lastUnkErr = now;
+                    std::cerr << "[yolo_npu] Worker " << id << " unknown exception" << std::endl;
+                }
             }
         }
     }
@@ -164,10 +197,17 @@ extern "C" YOLO_NPU_API void yolo_npu_destroy(void* handle) {
     }
     auto* h = static_cast<YoloNpuHandle*>(handle);
 
-    // Stop threads
+    // Stop threads cleanly under unified state_mutex (eliminates lost wakeups)
+    {
+        std::lock_guard<std::mutex> lock(h->state_mutex);
+        for (int i = 0; i < 2; i++) {
+            h->worker_running[i] = false;
+        }
+    }
     for (int i = 0; i < 2; i++) {
-        h->worker_running[i] = false;
         h->worker_cv[i].notify_all();
+    }
+    for (int i = 0; i < 2; i++) {
         if (h->worker_threads[i].joinable()) {
             h->worker_threads[i].join();
         }
@@ -234,30 +274,39 @@ extern "C" YOLO_NPU_API int yolo_npu_detect(void* handle, uint8_t* nv12_data, in
     return 0;
 }
 
-YOLO_NPU_API int yolo_npu_detect_async(void* handle, uint8_t* nv12_data, int width, int height, yolo_npu_callback_t callback) {
-    if (!handle || !nv12_data || width < 2 || height < 2) {
+YOLO_NPU_API int yolo_npu_detect_async_checked(void* handle, uint8_t* nv12_data, size_t data_size, int width, int height, yolo_npu_callback_t callback) {
+    if (!handle || !nv12_data || width < 2 || height < 2 ||
+        (width % 2 != 0) || (height % 2 != 0) ||
+        width > 4096 || height > 4096) {
         return -1;
     }
     auto* h = static_cast<YoloNpuHandle*>(handle);
 
-    const size_t needed_size = static_cast<size_t>(width) * height * 3 / 2;
+    const size_t needed_size = static_cast<size_t>(width) * static_cast<size_t>(height) * 3 / 2;
+    if (data_size < needed_size) {
+        return -1;
+    }
 
-    // 1. Lazy allocate/reallocate buffers if width/height changed
+    // 1. Acquire state_mutex to check resolution, reallocate safely, and reserve a worker
+    int target_worker = -1;
+    uint8_t* write_buf = nullptr;
     {
-        std::lock_guard<std::mutex> lock(h->scheduler_mutex);
+        std::lock_guard<std::mutex> lock(h->state_mutex);
         if (h->frame_width != width || h->frame_height != height) {
-            // Free old buffers if allocated
+            // CRASH-03 fix: NEVER free frame_buffers while any worker thread is reading them!
+            if (h->worker_busy[0] || h->worker_busy[1]) {
+                return 0;
+            }
             for (int i = 0; i < 3; i++) {
                 if (h->frame_buffers[i] != nullptr) {
                     free(h->frame_buffers[i]);
                     h->frame_buffers[i] = nullptr;
                 }
             }
-            // Allocate new buffers
             h->frame_width = width;
             h->frame_height = height;
             h->frame_buffer_size = needed_size;
-            
+
             bool success = true;
             for (int i = 0; i < 3; i++) {
                 if (posix_memalign((void **)&h->frame_buffers[i], 4096, h->frame_buffer_size) != 0) {
@@ -266,60 +315,76 @@ YOLO_NPU_API int yolo_npu_detect_async(void* handle, uint8_t* nv12_data, int wid
                 }
             }
             if (!success) {
+                for (int i = 0; i < 3; i++) {
+                    if (h->frame_buffers[i] != nullptr) {
+                        free(h->frame_buffers[i]);
+                        h->frame_buffers[i] = nullptr;
+                    }
+                }
                 h->frame_buffer_size = 0;
                 h->frame_width = 0;
                 h->frame_height = 0;
-                std::cerr << "[yolo_npu] Failed to allocate buffers" << std::endl;
+                static std::chrono::steady_clock::time_point s_lastAllocErr = std::chrono::steady_clock::time_point::min();
+                auto now = std::chrono::steady_clock::now();
+                if (s_lastAllocErr == std::chrono::steady_clock::time_point::min() ||
+                    std::chrono::duration_cast<std::chrono::seconds>(now - s_lastAllocErr).count() >= 5) {
+                    s_lastAllocErr = now;
+                    std::cerr << "[yolo_npu] Failed to allocate buffers" << std::endl;
+                }
                 return -1;
             }
             h->write_buffer_idx = 2;
             h->worker_buffer_idx[0] = 0;
             h->worker_buffer_idx[1] = 1;
         }
-    }
 
-    // 2. Find an idle worker
-    int target_worker = -1;
-    {
-        std::lock_guard<std::mutex> lock(h->scheduler_mutex);
+        // Find an idle worker
         for (int i = 0; i < 2; i++) {
             if (h->worker_running[i] && !h->worker_busy[i]) {
                 target_worker = i;
-                h->worker_busy[i] = true;
                 break;
             }
         }
+        if (target_worker == -1) {
+            return 0;
+        }
+
+        write_buf = h->frame_buffers[h->write_buffer_idx];
+        if (write_buf == nullptr) {
+            return -1;
+        }
     }
 
-    if (target_worker == -1) {
-        // Both workers busy, skip this frame
-        return 0; // Return 0 to indicate skipped but not fatal error
-    }
+    // 2. Copy input frame into exclusively owned write buffer (outside lock)
+    std::memcpy(write_buf, nv12_data, needed_size);
 
-    // 3. Copy input frame into active write buffer
-    std::copy(nv12_data, nv12_data + h->frame_buffer_size, h->frame_buffers[h->write_buffer_idx]);
-
-    // 4. Swap buffer and set callback
+    // 3. Swap buffer, mark worker busy, and wake under unified state_mutex
     {
-        std::lock_guard<std::mutex> lock(h->scheduler_mutex);
+        std::lock_guard<std::mutex> lock(h->state_mutex);
+        if (!h->worker_running[target_worker] || h->worker_busy[target_worker]) {
+            return 0;
+        }
         std::swap(h->write_buffer_idx, h->worker_buffer_idx[target_worker]);
-        h->worker_callbacks[target_worker] = callback;
-    }
-
-    // 5. Wake up worker
-    {
-        std::lock_guard<std::mutex> lock(h->worker_mutex[target_worker]);
-        // Lock and notify
+        h->worker_callbacks[target_worker] = std::move(callback);
+        h->worker_busy[target_worker] = true;
     }
     h->worker_cv[target_worker].notify_one();
 
     return 0;
 }
 
+YOLO_NPU_API int yolo_npu_detect_async(void* handle, uint8_t* nv12_data, int width, int height, yolo_npu_callback_t callback) {
+    if (width < 2 || height < 2) {
+        return -1;
+    }
+    const size_t assumed_size = static_cast<size_t>(width) * static_cast<size_t>(height) * 3 / 2;
+    return yolo_npu_detect_async_checked(handle, nv12_data, assumed_size, width, height, std::move(callback));
+}
+
 YOLO_NPU_API bool yolo_npu_is_busy(void* handle) {
     if (!handle) return true;
     auto* h = static_cast<YoloNpuHandle*>(handle);
-    std::lock_guard<std::mutex> lock(h->scheduler_mutex);
+    std::lock_guard<std::mutex> lock(h->state_mutex);
     return h->worker_busy[0] && h->worker_busy[1];
 }
 

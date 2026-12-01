@@ -18,6 +18,11 @@ bool RgaProcessor::initialize(int width, int height, unsigned int pixFormat)
 {
     cleanup();
 
+    if (width < 2 || height < 2 || (width % 2 != 0) || (height % 2 != 0) || width > 4096 || height > 4096)
+    {
+        return false;
+    }
+
     m_width = width;
     m_height = height;
     m_pixFormat = pixFormat;

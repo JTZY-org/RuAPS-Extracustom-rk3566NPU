@@ -100,6 +100,7 @@ YOLO_NPU_API const char* yolo_npu_coco_cls_to_name(int cls_id);
 #ifdef __cplusplus
 } // extern "C"
 YOLO_NPU_API int yolo_npu_detect_async(void* handle, uint8_t* nv12_data, int width, int height, yolo_npu_callback_t callback);
+YOLO_NPU_API int yolo_npu_detect_async_checked(void* handle, uint8_t* nv12_data, size_t data_size, int width, int height, yolo_npu_callback_t callback);
 YOLO_NPU_API bool yolo_npu_is_busy(void* handle);
 extern "C" {
 #endif

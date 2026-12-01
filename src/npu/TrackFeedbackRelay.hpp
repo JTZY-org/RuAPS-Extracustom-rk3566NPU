@@ -6,26 +6,38 @@
 #include <vector>
 
 // Person-track feedback is a fixed 11-byte packet: 0xFD 0x01.
+// Real-time motor status telemetry is a variable-length packet: 0xFD 0x04 (4 + 2*N bytes, N <= 16).
 // UserAppExChange runs Python first; YOLO callbacks push 0xFE later.
-// If the host pushBroadcastData keeps only the last packet, the FD pushed
+// If the host pushBroadcastData keeps only the last packet, an FD pushed
 // from Python is overwritten by a later FE and the ground station stays
 // stuck waiting for feedback.
-// Track enable/speed stay in user_app.py. Here we only remember the packet
-// Python just pushed, then re-push it after ProtocolSerializer::broadcast
-// has flushed every 0xFE for this frame.
+// Here we remember the latest 0xFD 0x01 (replayed while tracking is on, once on stop)
+// and the latest 0xFD 0x04 (one-shot replay per Python emit at ~8 Hz so it lands last
+// without starving 0xFE or 0xFD 0x01 on intervening frames).
 class TrackFeedbackRelay
 {
 public:
     static void noteFromPython(const std::vector<uint8_t> &packet)
     {
-        if (packet.size() != 11 || packet[0] != 0xFD || packet[1] != 0x01)
+        if (packet.size() == 11 && packet[0] == 0xFD && packet[1] == 0x01)
         {
+            State &s = state();
+            std::lock_guard<std::mutex> lock(s.mu);
+            s.latest = packet;
+            s.pending = true;
             return;
         }
-        State &s = state();
-        std::lock_guard<std::mutex> lock(s.mu);
-        s.latest = packet;
-        s.pending = true;
+        if (packet.size() >= 4 && packet.size() <= 36 && packet[0] == 0xFD && packet[1] == 0x04)
+        {
+            const size_t motorCount = static_cast<size_t>(packet[3]);
+            if (motorCount <= 16 && packet.size() == 4 + 2 * motorCount)
+            {
+                State &s = state();
+                std::lock_guard<std::mutex> lock(s.mu);
+                s.motorLatest = packet;
+                s.motorPending = true;
+            }
+        }
     }
 
     static void replayAfterDetections(const std::function<void(std::vector<uint8_t>)> &pushCallback)
@@ -35,25 +47,39 @@ public:
             return;
         }
 
-        std::vector<uint8_t> copy;
+        std::vector<uint8_t> trackCopy;
+        std::vector<uint8_t> motorCopy;
         {
             State &s = state();
             std::lock_guard<std::mutex> lock(s.mu);
-            if (!s.pending || s.latest.size() != 11)
+            if (s.pending && s.latest.size() == 11)
             {
-                return;
+                trackCopy = s.latest;
+                // Byte2 bit0 = tracking on. While on, every YOLO callback re-pushes
+                // after FE so the next FE cannot bury the latest FD. Stop frames
+                // have bit0 clear and are re-pushed only once.
+                const bool trackingOn = (trackCopy[2] & 0x01) != 0;
+                if (!trackingOn)
+                {
+                    s.pending = false;
+                }
             }
-            copy = s.latest;
-            // Byte2 bit0 = tracking on. While on, every YOLO callback re-pushes
-            // after FE so the next FE cannot bury the latest FD. Stop frames
-            // have bit0 clear and are re-pushed only once.
-            const bool trackingOn = (copy[2] & 0x01) != 0;
-            if (!trackingOn)
+            if (s.motorPending && s.motorLatest.size() >= 4)
             {
-                s.pending = false;
+                // One-shot replay: Python emits 0xFD 0x04 at ~8 Hz (~1 of every 3-4 frames),
+                // so replaying once guarantees delivery without starving 0xFE or 0xFD 0x01.
+                motorCopy = s.motorLatest;
+                s.motorPending = false;
             }
         }
-        pushCallback(std::move(copy));
+        if (!trackCopy.empty())
+        {
+            pushCallback(std::move(trackCopy));
+        }
+        if (!motorCopy.empty())
+        {
+            pushCallback(std::move(motorCopy));
+        }
     }
 
 private:
@@ -62,6 +88,8 @@ private:
         std::mutex mu;
         std::vector<uint8_t> latest;
         bool pending = false;
+        std::vector<uint8_t> motorLatest;
+        bool motorPending = false;
     };
 
     static State &state()

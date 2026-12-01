@@ -96,9 +96,17 @@ bool YoloEngine::isBusy() const
     return yolo_npu_is_busy(m_yoloHandle);
 }
 
-bool YoloEngine::detectAsync(const uint8_t *frameData, int width, int height, yolo_npu_callback_t callback)
+bool YoloEngine::detectAsync(const uint8_t *frameData, size_t dataSize, int width, int height, yolo_npu_callback_t callback)
 {
-    if (frameData == nullptr)
+    if (frameData == nullptr || width < 2 || height < 2 ||
+        (width % 2 != 0) || (height % 2 != 0) ||
+        width > 4096 || height > 4096)
+    {
+        return false;
+    }
+
+    const size_t neededSize = static_cast<size_t>(width) * static_cast<size_t>(height) * 3 / 2;
+    if (dataSize < neededSize)
     {
         return false;
     }
@@ -111,8 +119,8 @@ bool YoloEngine::detectAsync(const uint8_t *frameData, int width, int height, yo
 
     if (config::ENABLE_PRINT_EXCHANGE)
     {
-        return yolo_npu_detect_async(m_yoloHandle, const_cast<uint8_t *>(frameData), width, height, [this, cb = std::move(callback)](const yolo_image_info_t &info)
-                                     {
+        return yolo_npu_detect_async_checked(m_yoloHandle, const_cast<uint8_t *>(frameData), dataSize, width, height, [this, cb = std::move(callback)](const yolo_image_info_t &info)
+                                             {
             m_perfMonitor.tickFrame();
             
             auto now = std::chrono::steady_clock::now();
@@ -125,11 +133,11 @@ bool YoloEngine::detectAsync(const uint8_t *frameData, int width, int height, yo
             if (cb)
             {
                 cb(info);
-            } });
+            } }) == 0;
     }
     else
     {
-        return yolo_npu_detect_async(m_yoloHandle, const_cast<uint8_t *>(frameData), width, height, std::move(callback));
+        return yolo_npu_detect_async_checked(m_yoloHandle, const_cast<uint8_t *>(frameData), dataSize, width, height, std::move(callback)) == 0;
     }
 }
 

@@ -109,15 +109,25 @@ public:
                      << " Box=(" << det.x1 << "," << det.y1 << ")-(" << det.x2 << "," << det.y2 << ")"
                      << std::endl;
 
+            auto clampU16 = [](int v) -> uint16_t
+            {
+                if (v < 0) return 0;
+                if (v > 65535) return 65535;
+                return static_cast<uint16_t>(v);
+            };
+            float confClamped = det.prob;
+            if (confClamped < 0.0f) confClamped = 0.0f;
+            if (confClamped > 1.0f) confClamped = 1.0f;
+
             DetectionBox boxDet;
-            boxDet.id = static_cast<uint16_t>(i + 1);
-            boxDet.type = static_cast<uint16_t>(det.cls_id);
-            boxDet.confidence = static_cast<uint16_t>(det.prob * 100.0f);
-            boxDet.x1 = static_cast<uint16_t>(det.x1);
-            boxDet.y1 = static_cast<uint16_t>(det.y1);
-            boxDet.x2 = static_cast<uint16_t>(det.x2);
-            boxDet.y2 = static_cast<uint16_t>(det.y2);
-            boxDet.track_id = static_cast<uint16_t>(trackId);
+            boxDet.id = clampU16(static_cast<int>(i + 1));
+            boxDet.type = clampU16(det.cls_id);
+            boxDet.confidence = clampU16(static_cast<int>(confClamped * 100.0f));
+            boxDet.x1 = clampU16(det.x1);
+            boxDet.y1 = clampU16(det.y1);
+            boxDet.x2 = clampU16(det.x2);
+            boxDet.y2 = clampU16(det.y2);
+            boxDet.track_id = clampU16(trackId);
 
             std::vector<uint8_t> broadcastData = serialize(boxDet);
             if (pushCallback)

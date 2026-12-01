@@ -132,10 +132,22 @@ extern "C" void UserAppExChange(UserAppData data)
             data.cameraFrame.height = finalHeight;
         }
 
-        // 2. Run Python first. Person track may push 0xFD 0x01 here when enabled.
+        // 2. Flush any completed NPU 0xFE packets FIRST on this host thread (never from NPU worker threads!),
+        //    then run Python (which may push fresh 0xFD packets), then replay pending 0xFD if 0xFE was flushed.
+        size_t flushedFeCount = 0;
+        if (data.pushBroadcastData != nullptr)
+        {
+            flushedFeCount = ProtocolSerializer::flushPendingOnHostThread(data.pushBroadcastData);
+        }
+
         g_pythonEngine.execute(data, broadcastPackets);
 
-        // 3. NPU async detect. Callback pushes 0xFE first, then re-pushes pending FD packets.
+        if (flushedFeCount > 0 && data.pushBroadcastData != nullptr)
+        {
+            TrackFeedbackRelay::replayAfterDetections(data.pushBroadcastData);
+        }
+
+        // 3. NPU async detect (computes tracks & queues 0xFE in memory; zero cross-thread host callbacks).
         if (rotatedFrame != nullptr &&
             finalWidth >= 2 && finalHeight >= 2 &&
             (finalWidth % 2 == 0) && (finalHeight % 2 == 0) &&

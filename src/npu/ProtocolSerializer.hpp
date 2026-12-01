@@ -40,6 +40,8 @@ class ProtocolSerializer
 private:
     inline static std::vector<TrackedBox> s_latestDetections;
     inline static std::mutex s_detectionsMutex;
+    inline static std::vector<std::vector<uint8_t>> s_pendingFePackets;
+    inline static std::mutex s_fePacketsMutex;
 
 public:
     inline static std::vector<TrackedBox> getLatestDetections()
@@ -52,6 +54,30 @@ public:
     {
         std::lock_guard<std::mutex> lock(s_detectionsMutex);
         s_latestDetections = dets;
+    }
+
+    // Drain queued 0xFE packets on the host UserAppExChange thread so pushBroadcastData
+    // is NEVER called concurrently from background NPU worker threads!
+    inline static size_t flushPendingOnHostThread(const std::function<void(std::vector<uint8_t>)> &pushCallback)
+    {
+        std::vector<std::vector<uint8_t>> batch;
+        {
+            std::lock_guard<std::mutex> lock(s_fePacketsMutex);
+            if (s_pendingFePackets.empty())
+            {
+                return 0;
+            }
+            batch.swap(s_pendingFePackets);
+        }
+        if (!pushCallback)
+        {
+            return 0;
+        }
+        for (auto &pkt : batch)
+        {
+            pushCallback(std::move(pkt));
+        }
+        return batch.size();
     }
 
     inline static std::vector<uint8_t> serialize(const DetectionBox &det)
@@ -98,6 +124,8 @@ public:
         }
 
         std::vector<TrackedBox> currentTracks;
+        std::vector<std::vector<uint8_t>> feBatch;
+        feBatch.reserve(trackedObjs.size());
         for (size_t i = 0; i < trackedObjs.size(); ++i)
         {
             int trackId = trackedObjs[i].first;
@@ -130,10 +158,7 @@ public:
             boxDet.track_id = clampU16(trackId);
 
             std::vector<uint8_t> broadcastData = serialize(boxDet);
-            if (pushCallback)
-            {
-                pushCallback(broadcastData);
-            }
+            feBatch.push_back(std::move(broadcastData));
 
             TrackedBox tb;
             tb.track_id = trackId;
@@ -147,8 +172,12 @@ public:
         }
         setLatestDetections(currentTracks);
 
-        // All 0xFE packets for this callback are done. Host keeps only the last
-        // packet, so re-push track feedback once so it lands last.
-        TrackFeedbackRelay::replayAfterDetections(pushCallback);
+        // Store latest frame's 0xFE batch for synchronous flushing on UserAppExChange thread.
+        // Do NOT call host pushCallback here on NPU worker threads (prevents std::vector race / std::bad_alloc)!
+        (void)pushCallback;
+        {
+            std::lock_guard<std::mutex> lock(s_fePacketsMutex);
+            s_pendingFePackets = std::move(feBatch);
+        }
     }
 };

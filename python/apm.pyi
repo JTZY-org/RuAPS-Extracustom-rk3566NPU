@@ -122,7 +122,8 @@ def set_pid(
     d_set_yaw: float,
 ) -> None:
     """
-    Set flight controller PID gains (angle limit gain, angle gain, P/I/D for pitch, roll, yaw).
+    Set flight controller PID post-multipliers (baseline = 1.0 for all 15 parameters:
+    angle limit gain, angle gain, and P/I/D multipliers for pitch, roll, yaw).
     Maps to APMControllerPIDSet.
     """
     ...

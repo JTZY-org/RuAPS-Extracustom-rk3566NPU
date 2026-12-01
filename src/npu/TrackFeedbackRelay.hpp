@@ -37,6 +37,14 @@ public:
                 s.motorLatest = packet;
                 s.motorPending = true;
             }
+            return;
+        }
+        if (packet.size() == 18 && packet[0] == 0xFD && packet[1] == 0x05)
+        {
+            State &s = state();
+            std::lock_guard<std::mutex> lock(s.mu);
+            s.boxLatest = packet;
+            s.boxPending = true;
         }
     }
 
@@ -49,6 +57,7 @@ public:
 
         std::vector<uint8_t> trackCopy;
         std::vector<uint8_t> motorCopy;
+        std::vector<uint8_t> boxCopy;
         {
             State &s = state();
             std::lock_guard<std::mutex> lock(s.mu);
@@ -71,6 +80,12 @@ public:
                 motorCopy = s.motorLatest;
                 s.motorPending = false;
             }
+            if (s.boxPending && s.boxLatest.size() == 18)
+            {
+                // One-shot replay for 0xFD 0x05 Box Mode status (~8 Hz while active)
+                boxCopy = s.boxLatest;
+                s.boxPending = false;
+            }
         }
         if (!trackCopy.empty())
         {
@@ -79,6 +94,10 @@ public:
         if (!motorCopy.empty())
         {
             pushCallback(std::move(motorCopy));
+        }
+        if (!boxCopy.empty())
+        {
+            pushCallback(std::move(boxCopy));
         }
     }
 
@@ -90,6 +109,8 @@ private:
         bool pending = false;
         std::vector<uint8_t> motorLatest;
         bool motorPending = false;
+        std::vector<uint8_t> boxLatest;
+        bool boxPending = false;
     };
 
     static State &state()

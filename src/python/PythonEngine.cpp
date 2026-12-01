@@ -88,13 +88,26 @@ namespace
     }
 }
 
-// CPython wrappers implementation
+// CPython wrappers implementation (all host callbacks wrapped in try/catch so C++ exceptions never cross CPython C frames)
 PyObject *PythonEngine::apm_ARM(PyObject *self, PyObject *args)
 {
     if (g_apmControllerARM)
     {
-        g_apmControllerARM();
-        Py_RETURN_NONE;
+        try
+        {
+            g_apmControllerARM();
+            Py_RETURN_NONE;
+        }
+        catch (const std::exception &e)
+        {
+            PyErr_SetString(PyExc_RuntimeError, e.what());
+            return nullptr;
+        }
+        catch (...)
+        {
+            PyErr_SetString(PyExc_RuntimeError, "C++ exception in APMControllerARM");
+            return nullptr;
+        }
     }
     PyErr_SetString(PyExc_RuntimeError, "APMControllerARM pointer is null");
     return nullptr;
@@ -104,12 +117,25 @@ PyObject *PythonEngine::apm_DISARM(PyObject *self, PyObject *args)
 {
     if (g_apmControllerDISARM)
     {
-        g_apmControllerDISARM();
-        if (g_apmControllerSpeed)
+        try
         {
-            g_apmControllerSpeed(0, 0, 0, 0.0f);
+            g_apmControllerDISARM();
+            if (g_apmControllerSpeed)
+            {
+                g_apmControllerSpeed(0, 0, 0, 0.0f);
+            }
+            Py_RETURN_NONE;
         }
-        Py_RETURN_NONE;
+        catch (const std::exception &e)
+        {
+            PyErr_SetString(PyExc_RuntimeError, e.what());
+            return nullptr;
+        }
+        catch (...)
+        {
+            PyErr_SetString(PyExc_RuntimeError, "C++ exception in APMControllerDISARM");
+            return nullptr;
+        }
     }
     PyErr_SetString(PyExc_RuntimeError, "APMControllerDISARM pointer is null");
     return nullptr;
@@ -132,8 +158,21 @@ PyObject *PythonEngine::apm_Position(PyObject *self, PyObject *args)
     bool resetHome = PyObject_IsTrue(resetHomeObj);
     if (g_apmControllerPosition)
     {
-        g_apmControllerPosition(x, y, z, yaw, resetHome);
-        Py_RETURN_NONE;
+        try
+        {
+            g_apmControllerPosition(x, y, z, yaw, resetHome);
+            Py_RETURN_NONE;
+        }
+        catch (const std::exception &e)
+        {
+            PyErr_SetString(PyExc_RuntimeError, e.what());
+            return nullptr;
+        }
+        catch (...)
+        {
+            PyErr_SetString(PyExc_RuntimeError, "C++ exception in APMControllerPosition");
+            return nullptr;
+        }
     }
     PyErr_SetString(PyExc_RuntimeError, "APMControllerPosition pointer is null");
     return nullptr;
@@ -154,8 +193,21 @@ PyObject *PythonEngine::apm_GPSPosition(PyObject *self, PyObject *args)
     }
     if (g_apmControllerGPSPosition)
     {
-        g_apmControllerGPSPosition(lat, lng, yaw, alt);
-        Py_RETURN_NONE;
+        try
+        {
+            g_apmControllerGPSPosition(lat, lng, yaw, alt);
+            Py_RETURN_NONE;
+        }
+        catch (const std::exception &e)
+        {
+            PyErr_SetString(PyExc_RuntimeError, e.what());
+            return nullptr;
+        }
+        catch (...)
+        {
+            PyErr_SetString(PyExc_RuntimeError, "C++ exception in APMControllerGPSPosition");
+            return nullptr;
+        }
     }
     PyErr_SetString(PyExc_RuntimeError, "APMControllerGPSPosition pointer is null");
     return nullptr;
@@ -176,8 +228,21 @@ PyObject *PythonEngine::apm_Speed(PyObject *self, PyObject *args)
     }
     if (g_apmControllerSpeed)
     {
-        g_apmControllerSpeed(x, y, z, yaw);
-        Py_RETURN_NONE;
+        try
+        {
+            g_apmControllerSpeed(x, y, z, yaw);
+            Py_RETURN_NONE;
+        }
+        catch (const std::exception &e)
+        {
+            PyErr_SetString(PyExc_RuntimeError, e.what());
+            return nullptr;
+        }
+        catch (...)
+        {
+            PyErr_SetString(PyExc_RuntimeError, "C++ exception in APMControllerSpeed");
+            return nullptr;
+        }
     }
     PyErr_SetString(PyExc_RuntimeError, "APMControllerSpeed pointer is null");
     return nullptr;
@@ -197,8 +262,21 @@ PyObject *PythonEngine::apm_Servo(PyObject *self, PyObject *args)
     }
     if (g_apmControllerServo)
     {
-        g_apmControllerServo(pin, pwm);
-        Py_RETURN_NONE;
+        try
+        {
+            g_apmControllerServo(pin, pwm);
+            Py_RETURN_NONE;
+        }
+        catch (const std::exception &e)
+        {
+            PyErr_SetString(PyExc_RuntimeError, e.what());
+            return nullptr;
+        }
+        catch (...)
+        {
+            PyErr_SetString(PyExc_RuntimeError, "C++ exception in APMControllerServo");
+            return nullptr;
+        }
     }
     PyErr_SetString(PyExc_RuntimeError, "APMControllerServo pointer is null");
     return nullptr;
@@ -234,10 +312,23 @@ PyObject *PythonEngine::apm_CBTRSet(PyObject *self, PyObject *args, PyObject *kw
     }
     if (g_apmControllerCBTRSet)
     {
-        g_apmControllerCBTRSet(angleRatePitch, angleRateRoll, angleRateYaw,
-                               anglePitch, angleRoll, angleYaw,
-                               throttle);
-        Py_RETURN_NONE;
+        try
+        {
+            g_apmControllerCBTRSet(angleRatePitch, angleRateRoll, angleRateYaw,
+                                   anglePitch, angleRoll, angleYaw,
+                                   throttle);
+            Py_RETURN_NONE;
+        }
+        catch (const std::exception &e)
+        {
+            PyErr_SetString(PyExc_RuntimeError, e.what());
+            return nullptr;
+        }
+        catch (...)
+        {
+            PyErr_SetString(PyExc_RuntimeError, "C++ exception in APMControllerCBTRSet");
+            return nullptr;
+        }
     }
     PyErr_SetString(PyExc_RuntimeError, "APMControllerCBTRSet pointer is null");
     return nullptr;
@@ -287,12 +378,25 @@ PyObject *PythonEngine::apm_PIDSet(PyObject *self, PyObject *args, PyObject *kwa
     }
     if (g_apmControllerPIDSet)
     {
-        g_apmControllerPIDSet(angleLimGainPitch, angleLimGainRoll, angleLimGainYaw,
-                              angleGainPitch, angleGainRoll, angleGainYaw,
-                              pSetPitch, pSetRoll, pSetYaw,
-                              iSetPitch, iSetRoll, iSetYaw,
-                              dSetPitch, dSetRoll, dSetYaw);
-        Py_RETURN_NONE;
+        try
+        {
+            g_apmControllerPIDSet(angleLimGainPitch, angleLimGainRoll, angleLimGainYaw,
+                                  angleGainPitch, angleGainRoll, angleGainYaw,
+                                  pSetPitch, pSetRoll, pSetYaw,
+                                  iSetPitch, iSetRoll, iSetYaw,
+                                  dSetPitch, dSetRoll, dSetYaw);
+            Py_RETURN_NONE;
+        }
+        catch (const std::exception &e)
+        {
+            PyErr_SetString(PyExc_RuntimeError, e.what());
+            return nullptr;
+        }
+        catch (...)
+        {
+            PyErr_SetString(PyExc_RuntimeError, "C++ exception in APMControllerPIDSet");
+            return nullptr;
+        }
     }
     PyErr_SetString(PyExc_RuntimeError, "APMControllerPIDSet pointer is null");
     return nullptr;
@@ -307,12 +411,27 @@ PyObject *PythonEngine::apm_PushBroadcast(PyObject *self, PyObject *args)
     }
     if (g_pushBroadcastData)
     {
-        std::vector<uint8_t> vec((uint8_t *)view.buf, (uint8_t *)view.buf + view.len);
-        g_pushBroadcastData(vec);
-        // Remember 0xFD 0x01 (track) and 0xFD 0x04 (motor telemetry) to replay after this frame's 0xFE.
-        TrackFeedbackRelay::noteFromPython(vec);
-        PyBuffer_Release(&view);
-        Py_RETURN_NONE;
+        try
+        {
+            std::vector<uint8_t> vec((uint8_t *)view.buf, (uint8_t *)view.buf + view.len);
+            g_pushBroadcastData(vec);
+            // Remember 0xFD 0x01 (track), 0xFD 0x04 (motor), 0xFD 0x05 (box) to replay if 0xFE was flushed.
+            TrackFeedbackRelay::noteFromPython(vec);
+            PyBuffer_Release(&view);
+            Py_RETURN_NONE;
+        }
+        catch (const std::exception &e)
+        {
+            PyBuffer_Release(&view);
+            PyErr_SetString(PyExc_RuntimeError, e.what());
+            return nullptr;
+        }
+        catch (...)
+        {
+            PyBuffer_Release(&view);
+            PyErr_SetString(PyExc_RuntimeError, "C++ exception in pushBroadcastData");
+            return nullptr;
+        }
     }
     PyBuffer_Release(&view);
     PyErr_SetString(PyExc_RuntimeError, "pushBroadcastData pointer is null");

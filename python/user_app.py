@@ -27,6 +27,7 @@ import time
 from typing import TYPE_CHECKING, Optional, List, Tuple
 
 import apm
+import box_mode
 import color_detector
 import servo_controller
 from protocol import (
@@ -36,6 +37,8 @@ from protocol import (
     FMT_POS_REL_HORIZ,
     FMT_POS_VERT,
     FMT_GIMBAL_CONTROL,
+    FMT_BOX_ENABLE_IDLE,
+    FMT_BOX_MANUAL_XY,
     pack_motor_status,
 )
 
@@ -388,8 +391,12 @@ def _maybe_push_motor_telemetry(telemetry: Optional['TelemetryData'], now: float
         pass
 
 
-def _set_fixed_mode(enabled: bool) -> None:
-    """E0 01 / E0 00. When enabled, clear position loops and landing; yaw travel restarts at 0."""
+def _set_fixed_mode(
+    enabled: bool,
+    custom_idle_throttle: Optional[float] = None,
+    telemetry: Optional['TelemetryData'] = None,
+) -> None:
+    """E0 01 / E0 00. Teaching PID Box Mode: tune PID (I=0, P*1.3, D*1.25) and follow XY via CBTR at idle."""
     global FIXED_MODE, FIXED_YAW_ACCUM_DEG, FIXED_YAW_LAST_T
     global FIXED_RAMP_START, FIXED_THROTTLE_PWM, _FIXED_RAMP_DONE
     global HORIZ_TARGET_ACTIVE, VERT_TARGET_ACTIVE, PYTHON_LANDING
@@ -403,17 +410,13 @@ def _set_fixed_mode(enabled: bool) -> None:
         HORIZ_TARGET_ACTIVE = False
         VERT_TARGET_ACTIVE = False
         PYTHON_LANDING = False
-        # Test box keeps yaw track only. Stop pan speed loop so it does not fight the throttle ramp.
-        _stop_flight_follow("fixed box", always_zero_speed=False)
-        _stop_range_hold("fixed box", always_zero_speed=False)
-        sys.stdout.write(
-            "\n[Python] Fixed-box mode ON. horiz/vert/land/gimbal ignored. "
-            f"throttle ramp {FIXED_THROTTLE_FROM}->{FIXED_THROTTLE_INIT} in {FIXED_THROTTLE_RAMP_S:.0f}s, "
-            f"cap {FIXED_THROTTLE_CAP}. motor pins={FIXED_MOTOR_PINS or 'unset'}\n"
-        )
+        # Stop all free-flight loops and zero speed before entering Box Mode
+        _stop_flight_follow("box mode", always_zero_speed=True)
+        _stop_person_track("box mode", always_zero_speed=True)
+        _stop_range_hold("box mode", always_zero_speed=True)
+        box_mode.g_box_mode_controller.enable(custom_idle_throttle=custom_idle_throttle)
     else:
-        sys.stdout.write("\n[Python] Fixed-box mode OFF\n")
-    sys.stdout.flush()
+        box_mode.g_box_mode_controller.disable(telemetry=telemetry)
 
 
 def _release_fixed_throttle() -> None:
@@ -573,7 +576,7 @@ def _stop_track_if_just_locked(telemetry: Optional['TelemetryData']) -> None:
         _stop_person_track("disarm flag", always_zero_speed=True)
         _stop_range_hold("disarm flag", always_zero_speed=True)
         if FIXED_MODE:
-            _release_fixed_throttle()
+            box_mode.g_box_mode_controller.on_disarm()
     LAST_DISARM_FLAG = locked
 
 
@@ -1056,7 +1059,6 @@ def handle_broadcast_packets(packets: List[bytes], telemetry: Optional['Telemetr
                     sys.stdout.write(f"\n[Python] Received {cmd_id:02X} 01: Arming flight controller\n")
                     sys.stdout.flush()
                     apm.arm()
-                    _begin_fixed_throttle_ramp()
                 elif action == 0:
                     sys.stdout.write(f"\n[Python] Received {cmd_id:02X} 00: Disarming flight controller and setting speed to 0\n")
                     sys.stdout.flush()
@@ -1066,13 +1068,11 @@ def handle_broadcast_packets(packets: List[bytes], telemetry: Optional['Telemetr
                     _stop_person_track("disarm cmd", always_zero_speed=True)
                     _stop_range_hold("disarm cmd", always_zero_speed=True)
                     if FIXED_MODE:
-                        _release_fixed_throttle()
+                        box_mode.g_box_mode_controller.on_disarm()
 
         # 2. Standalone Speed Landing (B0 / B1)
         elif cmd_id in (CmdID.LAND, CmdID.LAND_ALT):
             if FIXED_MODE:
-                sys.stdout.write(f"\n[Python] Land ignored in fixed-box mode raw={p.hex()}\n")
-                sys.stdout.flush()
                 continue
             size = struct.calcsize(FMT_LAND)
             if len(p) >= size:
@@ -1095,6 +1095,8 @@ def handle_broadcast_packets(packets: List[bytes], telemetry: Optional['Telemetr
 
         # 3. 0xD1 by packet length: 2 bytes = track switch; 5+ bytes = horiz move
         elif cmd_id == CmdID.POS_REL_HORIZ:
+            if FIXED_MODE:
+                continue
             if len(p) == 2:
                 action = p[1]
                 if action == 0x01:
@@ -1146,8 +1148,6 @@ def handle_broadcast_packets(packets: List[bytes], telemetry: Optional['Telemetr
         # 4. Vertical position control (0xD2): cmdid(uint8) + alt(int16) [cm]
         elif cmd_id == CmdID.POS_VERT:
             if FIXED_MODE:
-                sys.stdout.write(f"\n[Python] D2 ignored in fixed-box mode raw={p.hex()}\n")
-                sys.stdout.flush()
                 continue
             if PERSON_TRACK_ENABLED or FLIGHT_FOLLOW_ENABLED or RANGE_HOLD_ENABLED:
                 sys.stdout.write(
@@ -1183,6 +1183,8 @@ def handle_broadcast_packets(packets: List[bytes], telemetry: Optional['Telemetr
                 )
                 sys.stdout.flush()
         elif cmd_id == CmdID.FLIGHT_FOLLOW and len(p) == 2:
+            if FIXED_MODE:
+                continue
             action = p[1]
             if action == 0x01:
                 sys.stdout.write(f"\n[Python] Received D3 01: start flight follow raw={p.hex()}\n")
@@ -1196,6 +1198,8 @@ def handle_broadcast_packets(packets: List[bytes], telemetry: Optional['Telemetr
                 sys.stdout.write(f"\n[Python] D3 toggle ignored: raw={p.hex()}\n")
                 sys.stdout.flush()
         elif cmd_id == CmdID.RANGE_HOLD and len(p) == 2:
+            if FIXED_MODE:
+                continue
             action = p[1]
             if action == 0x01:
                 sys.stdout.write(f"\n[Python] Received D4 01: start range hold raw={p.hex()}\n")
@@ -1211,8 +1215,24 @@ def handle_broadcast_packets(packets: List[bytes], telemetry: Optional['Telemetr
         elif cmd_id == 0xD5:
             # Legacy VCM command safely ignored (VCM control removed)
             continue
-        elif cmd_id == CmdID.FIXED_BOX and len(p) == 2:
-            # Real flight follow does not use fixed automation. E0 stays off; 1000->1200 throttle ramp will not start.
+        elif cmd_id == CmdID.FIXED_BOX and len(p) >= 2:
+            subcmd = p[1]
+            if subcmd == 0x01:
+                custom_idle = None
+                size_idle = struct.calcsize(FMT_BOX_ENABLE_IDLE)
+                if len(p) >= size_idle:
+                    _, _, idle_u16 = struct.unpack(FMT_BOX_ENABLE_IDLE, p[:size_idle])
+                    custom_idle = float(idle_u16)
+                _set_fixed_mode(True, custom_idle_throttle=custom_idle, telemetry=telemetry)
+            elif subcmd == 0x00:
+                _set_fixed_mode(False, telemetry=telemetry)
+            elif subcmd == 0x02:
+                size_xy = struct.calcsize(FMT_BOX_MANUAL_XY)
+                if len(p) >= size_xy:
+                    _, _, roll_cdeg, pitch_cdeg = struct.unpack(FMT_BOX_MANUAL_XY, p[:size_xy])
+                    box_mode.g_box_mode_controller.set_manual_xy_cdeg(roll_cdeg, pitch_cdeg)
+            elif subcmd == 0x03:
+                box_mode.g_box_mode_controller.clear_manual_xy()
             continue
         else:
             # Silently ignore unknown/unhandled packets to prevent log spam
@@ -1333,39 +1353,13 @@ def exchange(frame_bytes: bytes, width: int, height: int, pixfmt: int, telemetry
     # 5. Disarm edge without a broadcast packet (RC) must also stop track
     _stop_track_if_just_locked(telemetry)
 
-    if FIXED_MODE:
-        process_fixed_throttle(start_time)
-    else:
-        # 6. Continuous position control (horizontal & vertical tracking)
-        process_position_control(telemetry)
-        # 7. Landing state machine
-        process_landing(telemetry, start_time)
-
-    # 7. Person track. Landing already stopped track above so descent speed is not overwritten this frame.
-    # Box and width/height here share the rotated frame. Yaw and pan are mutually exclusive.
-    if PERSON_TRACK_ENABLED:
-        process_person_track(width, telemetry)
-    elif FLIGHT_FOLLOW_ENABLED or RANGE_HOLD_ENABLED:
-        process_flight_follow(width, height, telemetry)
-
-    # 7.5. Real-time motor telemetry (0xFD 0x04) at ~8 Hz (active in all states: armed/disarmed, track on/off)
-    _maybe_push_motor_telemetry(telemetry, start_time)
-
-    # 8. Computer Vision & Frame Processing
+    # 5.5. Run color detector once per frame (used as optional fallback in Box Mode)
+    red_target = None
     global _LAST_EXCHANGE_ERR_LOG_T, _EXCHANGE_ERR_SUPPRESSED
     try:
         FRAME_COUNTER += 1
-
         if frame_bytes and width > 0 and height > 0:
-            color_detector.detect_red_target(frame_bytes, width, height)
-
-        latency = time.perf_counter() - start_time
-        SUM_LATENCY += latency
-
-        if FRAME_COUNTER % 30 == 0:
-            SUM_LATENCY = 0.0
-            SUM_INTERVAL = 0.0
-
+            red_target = color_detector.detect_red_target(frame_bytes, width, height)
     except Exception as e:
         now_err = time.perf_counter()
         if (now_err - _LAST_EXCHANGE_ERR_LOG_T) >= 5.0:
@@ -1379,5 +1373,30 @@ def exchange(frame_bytes: bytes, width: int, height: int, pixfmt: int, telemetry
             sys.stdout.flush()
         else:
             _EXCHANGE_ERR_SUPPRESSED += 1
+
+    if FIXED_MODE:
+        # Teaching PID Box Mode: CBTR attitude follow at safe idle throttle (no free-flight loops)
+        box_mode.g_box_mode_controller.tick(start_time, width, height, telemetry, red_target=red_target)
+    else:
+        # 6. Continuous position control (horizontal & vertical tracking)
+        process_position_control(telemetry)
+        # 7. Landing state machine
+        process_landing(telemetry, start_time)
+        # 7. Person track. Landing already stopped track above so descent speed is not overwritten this frame.
+        # Box and width/height here share the rotated frame. Yaw and pan are mutually exclusive.
+        if PERSON_TRACK_ENABLED:
+            process_person_track(width, telemetry)
+        elif FLIGHT_FOLLOW_ENABLED or RANGE_HOLD_ENABLED:
+            process_flight_follow(width, height, telemetry)
+
+    # 7.5. Real-time motor telemetry (0xFD 0x04) at ~8 Hz (active in all states: armed/disarmed, box/free-flight)
+    _maybe_push_motor_telemetry(telemetry, start_time)
+
+    # 8. Frame latency accumulator reset
+    latency = time.perf_counter() - start_time
+    SUM_LATENCY += latency
+    if FRAME_COUNTER % 30 == 0:
+        SUM_LATENCY = 0.0
+        SUM_INTERVAL = 0.0
 
     return 0

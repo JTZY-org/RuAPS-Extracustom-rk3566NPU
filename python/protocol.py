@@ -58,7 +58,8 @@ FMT_SELECT_TARGET = "<BBH"    # uint8 cmd(0xD6), uint8 action(1:lock, 0:unlock),
 FMT_SELECT_TARGET_3B = "<BH"  # uint8 cmd(0xD6), uint16 track_id (fallback 3-byte variant)
 FMT_GIMBAL_CONTROL = "<BBHH"  # uint8 reverse(0x00), uint8 mark(0xFB), uint16 servo_pwm, uint16 laser_pwm
 FMT_BOX_ENABLE_IDLE = "<BBH"  # uint8 cmd(0xE0), uint8 subcmd(0x01), uint16 idle_throttle_us
-FMT_BOX_MANUAL_XY = "<BBhh"   # uint8 cmd(0xE0), uint8 subcmd(0x02), int16 roll_cdeg, int16 pitch_cdeg
+FMT_BOX_MANUAL_YAW = "<BBh"   # uint8 cmd(0xE0), uint8 subcmd(0x02), int16 yaw_offset_cdeg (4B v2)
+FMT_BOX_MANUAL_XY = "<BBhh"   # Legacy 6B compat: cmd(0xE0), subcmd(0x02), int16 yaw_offset_cdeg, int16 unused
 
 
 # ==============================================================================
@@ -85,12 +86,15 @@ MOTOR_FLAG_ARMED = 0x01
 MOTOR_FLAG_DATA_VALID = 0x02
 MOTOR_MAX_CHANNELS = 16
 
-# Box mode status flags (0xFD 0x05)
+# Box mode status flags (0xFD 0x05 — box-yaw-track-v2)
 BOX_FLAG_ON = 0x01
 BOX_FLAG_ARMED = 0x02
 BOX_FLAG_HAS_VISUAL_TARGET = 0x04
-BOX_FLAG_MANUAL_XY = 0x08
+BOX_FLAG_MANUAL_YAW = 0x08
+BOX_FLAG_MANUAL_XY = 0x08  # Legacy alias
 BOX_FLAG_PID_APPLIED = 0x10
+BOX_FLAG_YAW_ONLY = 0x20
+BOX_STATUS_VERSION_YAW = 2
 
 # Target lock status flags & active mode enum (0xFD 0x06)
 LOCK_FLAG_SELECTED = 0x01     # bit0: aircraft has a non-zero selected_track_id
@@ -246,30 +250,35 @@ def pack_motor_status(armed: bool, data_valid: bool, motor_pwms: Iterable[object
 
 def pack_box_status(
     flags: int,
-    target_roll_cdeg: int,
-    target_pitch_cdeg: int,
-    actual_roll_cdeg: int,
-    actual_pitch_cdeg: int,
+    target_yaw_cdeg: int,
+    actual_yaw_cdeg: int,
+    yaw_rate_cmd_cdps: int,
+    actual_yaw_rate_cdps: int,
     idle_throttle_us: int,
     err_x_px: int,
-    err_y_px: int,
+    yaw_err_cdeg: int,
+    version: int = BOX_STATUS_VERSION_YAW,
 ) -> bytes:
     """
-    Pack 0xFD 0x05 teaching Box Mode status frame (18 bytes LE).
+    Pack 0xFD 0x05 teaching Box Mode Pure-Yaw status frame (18 bytes LE, box-yaw-track-v2).
+    Layout: uint8 magic(0xFD), uint8 subtype(0x05), uint8 flags, uint8 version(2),
+            int16 target_yaw_cdeg, int16 actual_yaw_cdeg,
+            int16 yaw_rate_cmd_cdps, int16 actual_yaw_rate_cdps,
+            uint16 idle_throttle_us, int16 err_x_px, int16 yaw_err_cdeg.
     """
     return struct.pack(
         FMT_BOX_STATUS,
         TELEMETRY_MAGIC,
         TELEMETRY_SUBTYPE_BOX_STATUS,
         int(flags) & 0xFF,
-        0,
-        _clamp_i16(target_roll_cdeg),
-        _clamp_i16(target_pitch_cdeg),
-        _clamp_i16(actual_roll_cdeg),
-        _clamp_i16(actual_pitch_cdeg),
+        int(version) & 0xFF,
+        _clamp_i16(target_yaw_cdeg),
+        _clamp_i16(actual_yaw_cdeg),
+        _clamp_i16(yaw_rate_cmd_cdps),
+        _clamp_i16(actual_yaw_rate_cdps),
         _clamp_u16(idle_throttle_us),
         _clamp_i16(err_x_px),
-        _clamp_i16(err_y_px),
+        _clamp_i16(yaw_err_cdeg),
     )
 
 

@@ -53,6 +53,7 @@ from protocol import (
     FMT_ARM,
     FMT_BOX_ENABLE_IDLE,
     FMT_BOX_MANUAL_XY,
+    FMT_BOX_MANUAL_YAW,
     FMT_GIMBAL_CONTROL,
     FMT_LAND,
     FMT_POS_REL_HORIZ,
@@ -321,11 +322,15 @@ def handle_broadcast_packets(packets: List[bytes], telemetry: Optional["Telemetr
                 _set_box_mode(False, telemetry=telemetry)
             elif subcmd == 0x02:
                 size_6b = struct.calcsize(FMT_BOX_MANUAL_XY)
+                size_4b = struct.calcsize(FMT_BOX_MANUAL_YAW)
                 if len(p) >= size_6b:
-                    _, _, roll_cdeg, pitch_cdeg = struct.unpack(FMT_BOX_MANUAL_XY, p[:size_6b])
-                    box_mode.g_box_mode_controller.set_manual_xy_cdeg(roll_cdeg, pitch_cdeg)
+                    _, _, yaw_offset_cdeg, _unused = struct.unpack(FMT_BOX_MANUAL_XY, p[:size_6b])
+                    box_mode.g_box_mode_controller.set_manual_yaw_cdeg(yaw_offset_cdeg)
+                elif len(p) >= size_4b:
+                    _, _, yaw_offset_cdeg = struct.unpack(FMT_BOX_MANUAL_YAW, p[:size_4b])
+                    box_mode.g_box_mode_controller.set_manual_yaw_cdeg(yaw_offset_cdeg)
             elif subcmd == 0x03:
-                box_mode.g_box_mode_controller.clear_manual_xy()
+                box_mode.g_box_mode_controller.clear_manual_yaw()
 
 
 # ==============================================================================
@@ -391,6 +396,7 @@ def exchange(frame_bytes: bytes, width: int, height: int, pixfmt: int, telemetry
                 width,
                 height,
                 telemetry,
+                target_state=target_state,
             )
         else:
             fc.tick_position(telemetry, tracking_active=vt.is_any_active)

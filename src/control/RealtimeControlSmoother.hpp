@@ -96,12 +96,15 @@ public:
         }
     }
 
-    void updateHostPointers(SpeedFn speedFn, CbtrFn cbtrFn, const bool *disarmFlagPtr)
+    void updateHostPointers(SpeedFn speedFn, CbtrFn cbtrFn, const bool *disarmFlagPtr,
+                            int *bbxSlot6 = nullptr, int *bbxSlot7 = nullptr)
     {
         std::lock_guard<std::mutex> lock(m_mu);
         m_speedFn = speedFn;
         m_cbtrFn = cbtrFn;
         m_disarmFlagPtr = disarmFlagPtr;
+        m_bbxSlot6 = bbxSlot6;
+        m_bbxSlot7 = bbxSlot7;
     }
 
     bool isActive() const
@@ -116,6 +119,7 @@ public:
         std::lock_guard<std::mutex> lock(m_mu);
         m_mode = Mode::Idle;
         resetFiltersLocked();
+        writeBlackboxLocked(0, 0);
     }
 
     void setSpeedTarget(float vxCmS, float vyCmS, float vzCmS, float yawDegS)
@@ -140,6 +144,7 @@ public:
             std::abs(m_filtVz.pos) < 0.35f && std::abs(m_filtYawRate.pos) < 0.05f)
         {
             resetFiltersLocked();
+            writeBlackboxLocked(0, 0);
             if (m_speedFn)
             {
                 try { m_speedFn(0, 0, 0, 0.0f); } catch (...) {}
@@ -226,6 +231,18 @@ private:
         m_filtCbtrYaw.reset(0.0f);
         m_filtCbtrRateYaw.reset(0.0f);
         m_filtCbtrThrottle.reset(1000.0f);
+    }
+
+    void writeBlackboxLocked(int v6, int v7)
+    {
+        if (m_bbxSlot6 != nullptr)
+        {
+            *m_bbxSlot6 = v6;
+        }
+        if (m_bbxSlot7 != nullptr)
+        {
+            *m_bbxSlot7 = v7;
+        }
     }
 
     void configureRealtimeThread()
@@ -322,11 +339,14 @@ private:
                     outY = m_quantY;
                     outZ = m_quantZ;
                     outYawRate = fyaw;
+                    writeBlackboxLocked(static_cast<int>(std::lround(fyaw * 100.0f)),
+                                        static_cast<int>(std::lround(fy * 100.0f)));
 
                     if (timedOut && outX == 0 && outY == 0 && outZ == 0 && outYawRate == 0.0f)
                     {
                         m_mode = Mode::Idle;
                         resetFiltersLocked();
+                        writeBlackboxLocked(0, 0);
                     }
                 }
                 else if (m_mode == Mode::Cbtr)
@@ -336,6 +356,7 @@ private:
                     {
                         m_mode = Mode::Idle;
                         resetFiltersLocked();
+                        writeBlackboxLocked(0, 0);
                         continue;
                     }
 
@@ -360,6 +381,8 @@ private:
                     outAR = fr;
                     outAY = fy;
                     outThr = fthr;
+                    writeBlackboxLocked(static_cast<int>(std::lround(fry * 100.0f)),
+                                        static_cast<int>(std::lround(fy * 100.0f)));
                 }
             }
 
@@ -385,6 +408,8 @@ private:
     SpeedFn m_speedFn = nullptr;
     CbtrFn m_cbtrFn = nullptr;
     const bool *m_disarmFlagPtr = nullptr;
+    int *m_bbxSlot6 = nullptr;
+    int *m_bbxSlot7 = nullptr;
 
     float m_targetVx = 0.0f;
     float m_targetVy = 0.0f;

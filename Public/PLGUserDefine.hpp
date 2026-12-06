@@ -80,6 +80,8 @@ struct ControllerData
 
     double *_CPU_Core_Temp; // deg in C, 85deg will trigle prearm failed protect
 
+    int *_UserBlackBox_Data[8]; // Blacbox record for user in
+
     // *all navigation is Body frame, Dont caculate as earth frame
     void (*APMControllerARM)(void);                                                   // In UserAuto, it will take off to 50cm or setting takeoff altitude
     void (*APMControllerDISARM)(void);                                                // lock down ESC immediately

@@ -43,6 +43,7 @@ class TelemetryData(TypedDict, total=False):
     nav_relative_pos: List[Optional[float]]    # Body frame in cm
     rc_channel_raw: List[Optional[int]]        # 1000 - 2000 us
     ef_channel_raw: List[Optional[int]]        # 1000 - 2000 us
+    user_blackbox: List[Optional[int]]         # 8 user Blackbox channels (userApp[0..7])
     BroadcastRecv: List[bytes]
     detections: List[DetectionItem]
 
@@ -126,6 +127,10 @@ def set_pid(
     angle limit gain, angle gain, and P/I/D multipliers for pitch, roll, yaw).
     Maps to APMControllerPIDSet.
     """
+    ...
+
+def set_blackbox(*values: int) -> None:
+    """Write up to 8 int32 values into Betaflight Blackbox userApp[0..7] (_UserBlackBox_Data)."""
     ...
 
 def push_broadcast(data: bytes) -> None:

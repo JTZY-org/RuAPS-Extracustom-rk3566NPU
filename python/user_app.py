@@ -98,6 +98,58 @@ def _current_active_mode_code() -> int:
     return visual_tracker.g_visual_tracker.active_mode_code
 
 
+def _record_user_blackbox(target_state: target_perception.TargetState, active_mode: int) -> None:
+    """
+    Stream 200 Hz visual perception & outer-loop setpoints into Betaflight Blackbox `userApp[0..5]`
+    (while `userApp[6..7]` are written at 1000 Hz directly by C++ `RealtimeControlSmoother`):
+      - userApp[0]: mode*100 + lock_flags (bit0=selected, bit1=visible, bit2=holding, bit3=manual_yaw)
+      - userApp[1]: selected_track_id (0 if unlocked)
+      - userApp[2]: raw_err_x_px (raw 33 Hz YOLO horizontal pixel offset)
+      - userApp[3]: comp_err_x_px (8 Hz filtered & IMU-decoupled horizontal pixel offset)
+      - userApp[4]: py_yaw_rate_cdps (200 Hz Python yaw rate command * 100, or pan_y_cm_s * 100)
+      - userApp[5]: py_target_yaw_cdeg (200 Hz Python target yaw * 100 in 0.01 deg matching attitude[2], or range_x * 100)
+    """
+    set_bbx = getattr(apm, "set_blackbox", None)
+    if set_bbx is None:
+        return
+
+    bm = box_mode.g_box_mode_controller
+    vt = visual_tracker.g_visual_tracker
+
+    flags = 0
+    if target_state.selected_track_id > 0:
+        flags |= 0x01
+        if target_state.visible:
+            flags |= 0x02
+        elif target_state.holding:
+            flags |= 0x04
+    if BOX_MODE_ACTIVE and bm.manual_yaw_mode:
+        flags |= 0x08
+
+    ch0 = int(active_mode) * 100 + flags
+    ch1 = int(target_state.selected_track_id)
+    ch2 = int(round(target_state.raw_err_x)) if target_state.visible else 0
+    ch3 = int(round(target_state.comp_err_x)) if (target_state.visible or target_state.holding) else 0
+
+    if BOX_MODE_ACTIVE:
+        ch4 = 0 if bm.manual_yaw_mode else int(round(bm.cmd_yaw_rate_deg_s * 100.0))
+        ch5 = int(round(bm.target_yaw_deg * 100.0))
+    elif vt.person_track_enabled:
+        ch4 = int(round(vt._cmd_yaw_deg_s * 100.0))
+        ch5 = int(round(vt._cmd_x_cm_s * 100.0))
+    elif vt.flight_follow_enabled or vt.range_hold_enabled:
+        ch4 = int(round(vt._cmd_y_cm_s * 100.0))
+        ch5 = int(round(vt._cmd_x_cm_s * 100.0))
+    else:
+        ch4 = 0
+        ch5 = 0
+
+    try:
+        set_bbx(ch0, ch1, ch2, ch3, ch4, ch5)
+    except Exception:
+        pass
+
+
 def _set_box_mode(
     enabled: bool,
     custom_idle_throttle: Optional[float] = None,
@@ -408,6 +460,9 @@ def exchange(frame_bytes: bytes, width: int, height: int, pixfmt: int, telemetry
                 landing_active=fc.landing_active,
                 box_mode_on=BOX_MODE_ACTIVE,
             )
+
+        # 6b. Record 200 Hz visual tracking & outer-loop setpoints to Betaflight Blackbox userApp[0..5]
+        _record_user_blackbox(target_state, active_mode_now)
 
         # 7. Time-division multiplexed 8 Hz downlink telemetry (`0xFD 0x06` & `0xFD 0x04`)
         #    Placed at the end of exchange() and mutually exclusive per frame so neither

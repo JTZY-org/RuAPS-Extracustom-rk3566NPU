@@ -29,6 +29,10 @@ namespace
                                   float, float, float, float, float, float,
                                   float, float, float) = nullptr;
 
+    // Validated host pointers for _UserBlackBox_Data[0..7] (Betaflight Blackbox userApp[0..7])
+    std::mutex g_bbxPtrsMu;
+    int *g_userBlackBoxPtrs[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+
     // 1000 Hz C++ critically-damped smoother feeding the 4~8 kHz host attitude/speed loop
     RealtimeControlSmoother g_rtSmoother;
 
@@ -430,6 +434,107 @@ PyObject *PythonEngine::apm_PIDSet(PyObject *self, PyObject *args, PyObject *kwa
     return nullptr;
 }
 
+PyObject *PythonEngine::apm_SetBlackbox(PyObject *self, PyObject *args)
+{
+    Py_ssize_t nargs = PyTuple_Size(args);
+    PyObject *seqObj = nullptr;
+    int vals[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int count = 0;
+
+    auto extractClampedInt = [](PyObject *item, int &out) -> bool
+    {
+        if (PyLong_Check(item))
+        {
+            long long v = PyLong_AsLongLong(item);
+            if (PyErr_Occurred())
+            {
+                PyErr_Clear();
+                return false;
+            }
+            if (v > 2147483647LL) v = 2147483647LL;
+            if (v < -2147483648LL) v = -2147483648LL;
+            out = static_cast<int>(v);
+            return true;
+        }
+        if (PyFloat_Check(item))
+        {
+            double d = PyFloat_AsDouble(item);
+            if (!std::isfinite(d))
+            {
+                out = 0;
+                return true;
+            }
+            long long v = std::llround(d);
+            if (v > 2147483647LL) v = 2147483647LL;
+            if (v < -2147483648LL) v = -2147483648LL;
+            out = static_cast<int>(v);
+            return true;
+        }
+        return false;
+    };
+
+    if (nargs == 1 && (PyList_Check(PyTuple_GetItem(args, 0)) || PyTuple_Check(PyTuple_GetItem(args, 0))))
+    {
+        seqObj = PySequence_Fast(PyTuple_GetItem(args, 0), "set_blackbox sequence");
+        if (!seqObj)
+        {
+            return nullptr;
+        }
+        Py_ssize_t slen = PySequence_Fast_GET_SIZE(seqObj);
+        count = static_cast<int>(std::min<Py_ssize_t>(slen, 8));
+        PyObject **items = PySequence_Fast_ITEMS(seqObj);
+        for (int i = 0; i < count; ++i)
+        {
+            if (!extractClampedInt(items[i], vals[i]))
+            {
+                Py_DECREF(seqObj);
+                PyErr_SetString(PyExc_TypeError, "set_blackbox elements must be int or float");
+                return nullptr;
+            }
+        }
+        Py_DECREF(seqObj);
+    }
+    else if (nargs >= 1 && nargs <= 8)
+    {
+        count = static_cast<int>(nargs);
+        for (int i = 0; i < count; ++i)
+        {
+            if (!extractClampedInt(PyTuple_GetItem(args, i), vals[i]))
+            {
+                PyErr_SetString(PyExc_TypeError, "set_blackbox arguments must be int or float");
+                return nullptr;
+            }
+        }
+    }
+    else
+    {
+        PyErr_SetString(PyExc_TypeError, "set_blackbox expects 1..8 numbers or a sequence of up to 8 numbers");
+        return nullptr;
+    }
+
+    const bool rtActive = g_rtSmoother.isActive();
+    std::lock_guard<std::mutex> bbxLock(g_bbxPtrsMu);
+    const int limit = std::min(count, 6);
+    for (int i = 0; i < limit; ++i)
+    {
+        if (g_userBlackBoxPtrs[i] != nullptr)
+        {
+            *g_userBlackBoxPtrs[i] = vals[i];
+        }
+    }
+    if (!rtActive)
+    {
+        for (int i = 6; i < 8; ++i)
+        {
+            if (g_userBlackBoxPtrs[i] != nullptr)
+            {
+                *g_userBlackBoxPtrs[i] = (i < count) ? vals[i] : 0;
+            }
+        }
+    }
+    Py_RETURN_NONE;
+}
+
 PyObject *PythonEngine::apm_PushBroadcast(PyObject *self, PyObject *args)
 {
     Py_buffer view;
@@ -455,6 +560,7 @@ static PyMethodDef APMMethods[] = {
     {"set_servo", PythonEngine::apm_Servo, METH_VARARGS, "Set servo output (pin, pwm_1000_2000)"},
     {"set_cbtr", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(PythonEngine::apm_CBTRSet)), METH_VARARGS | METH_KEYWORDS, "Set CBTR attitude/rate/throttle control smoothed at 1000 Hz"},
     {"set_pid", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(PythonEngine::apm_PIDSet)), METH_VARARGS | METH_KEYWORDS, "Set flight controller PID gains"},
+    {"set_blackbox", PythonEngine::apm_SetBlackbox, METH_VARARGS, "Write up to 8 int32 values to _UserBlackBox_Data (userApp[0..7])"},
     {"push_broadcast", PythonEngine::apm_PushBroadcast, METH_VARARGS, "Queue broadcast packet for host-thread TX"},
     {NULL, NULL, 0, NULL}};
 
@@ -644,11 +750,28 @@ void PythonEngine::onHostFrame(const UserAppData &data,
                                const std::vector<std::vector<uint8_t>> &broadcastPackets,
                                const std::function<void(std::vector<uint8_t>)> &pushCallback)
 {
-    // 1. Update 1000 Hz C++ RT smoother host pointers
+    // 1. Validate _UserBlackBox_Data[0..7] & update 1000 Hz C++ RT smoother host pointers
     const bool *disarmPtr = isValidPointer(data.APMData._SYS_DISARMFlag) ? data.APMData._SYS_DISARMFlag : nullptr;
+    int *validBbx[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+    for (int i = 0; i < 8; ++i)
+    {
+        if (isValidPointer(data.APMData._UserBlackBox_Data[i]))
+        {
+            validBbx[i] = data.APMData._UserBlackBox_Data[i];
+        }
+    }
+    {
+        std::lock_guard<std::mutex> bbxLock(g_bbxPtrsMu);
+        for (int i = 0; i < 8; ++i)
+        {
+            g_userBlackBoxPtrs[i] = validBbx[i];
+        }
+    }
     g_rtSmoother.updateHostPointers(data.APMData.APMControllerSpeed,
                                     data.APMData.APMControllerCBTRSet,
-                                    disarmPtr);
+                                    disarmPtr,
+                                    validBbx[6],
+                                    validBbx[7]);
 
     // 2. Latch live APMData pointers & incoming broadcast packets without touching Python GIL
     {
@@ -987,6 +1110,7 @@ PyObject *PythonEngine::buildTelemetryDict(const ControllerData &apmData, const 
     add_array("nav_relative_pos", packDoubleArray(apmData._NAV_Relative_Pos, 3));
     add_array("rc_channel_raw", packIntArray(apmData._RC_Channel_Raw, 16));
     add_array("ef_channel_raw", packIntArray(apmData._EF_Channel_Raw, 16));
+    add_array("user_blackbox", packIntArray(apmData._UserBlackBox_Data, 8));
 
     PyObject *pList = PyList_New(broadcastPackets.size());
     if (pList)

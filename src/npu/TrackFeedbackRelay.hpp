@@ -45,6 +45,14 @@ public:
             std::lock_guard<std::mutex> lock(s.mu);
             s.boxLatest = packet;
             s.boxPending = true;
+            return;
+        }
+        if (packet.size() == 8 && packet[0] == 0xFD && packet[1] == 0x06)
+        {
+            State &s = state();
+            std::lock_guard<std::mutex> lock(s.mu);
+            s.lockLatest = packet;
+            s.lockPending = true;
         }
     }
 
@@ -58,6 +66,7 @@ public:
         std::vector<uint8_t> trackCopy;
         std::vector<uint8_t> motorCopy;
         std::vector<uint8_t> boxCopy;
+        std::vector<uint8_t> lockCopy;
         {
             State &s = state();
             std::lock_guard<std::mutex> lock(s.mu);
@@ -86,6 +95,12 @@ public:
                 boxCopy = s.boxLatest;
                 s.boxPending = false;
             }
+            if (s.lockPending && s.lockLatest.size() == 8)
+            {
+                // One-shot replay for 0xFD 0x06 Target Lock status (~8 Hz + immediate D6 ACK)
+                lockCopy = s.lockLatest;
+                s.lockPending = false;
+            }
         }
         if (!trackCopy.empty())
         {
@@ -99,6 +114,10 @@ public:
         {
             pushCallback(std::move(boxCopy));
         }
+        if (!lockCopy.empty())
+        {
+            pushCallback(std::move(lockCopy));
+        }
     }
 
 private:
@@ -111,6 +130,8 @@ private:
         bool motorPending = false;
         std::vector<uint8_t> boxLatest;
         bool boxPending = false;
+        std::vector<uint8_t> lockLatest;
+        bool lockPending = false;
     };
 
     static State &state()

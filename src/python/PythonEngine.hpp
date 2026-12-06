@@ -1,9 +1,15 @@
 #pragma once
 
 #include <Python.h>
-#include <string>
-#include <mutex>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
 #include "Public/PLGUserDefine.hpp"
 
 // Set to 1 to enable Python dynamic hot-reload during development; set to 0 to disable in flight/production
@@ -20,7 +26,17 @@ public:
     bool initialize(const V4L2Tools::V4l2Info &vinfo);
     void cleanup();
 
+    // Non-blocking host-thread bridge: latches live APMData pointers, queues uplink packets,
+    // and paces outgoing 0xFD packets (1 per host frame) without touching the Python GIL.
+    void onHostFrame(const UserAppData &data,
+                     const std::vector<std::vector<uint8_t>> &broadcastPackets,
+                     const std::function<void(std::vector<uint8_t>)> &pushCallback);
+
+    // Legacy synchronous entry kept for compatibility if ever needed
     bool execute(const UserAppData &data, const std::vector<std::vector<uint8_t>> &broadcastPackets);
+
+    // Enqueue outgoing broadcast packet safely from the independent Python control thread
+    static void enqueueTxBroadcast(std::vector<uint8_t> packet);
 
     // CPython wrapper helper functions (must be public for static linkage inside APMMethods array)
     static PyObject* apm_ARM(PyObject* self, PyObject* args);
@@ -34,6 +50,12 @@ public:
     static PyObject* apm_PushBroadcast(PyObject* self, PyObject* args);
 
 private:
+    void controlThreadLoop();
+    bool runSingleTick(const ControllerData &apmData,
+                       int width, int height, unsigned int pixfmt,
+                       const std::vector<uint8_t> &bgrFrame,
+                       const std::vector<std::vector<uint8_t>> &rxPackets);
+
 #if ENABLE_PYTHON_HOT_RELOAD
     bool checkAndReloadPython(const ControllerData &apmData);
     bool reloadModule();
@@ -54,6 +76,18 @@ private:
     mutable std::mutex m_mutex;
     bool m_initialized;
     bool m_affinitySet;
+
+    std::atomic<bool> m_threadsRunning{false};
+    std::thread m_controlThread;
+
+    std::mutex m_ioMutex;
+    bool m_hasHostContext{false};
+    ControllerData m_latchedApmData{};
+    int m_latchedWidth{1920};
+    int m_latchedHeight{1080};
+    unsigned int m_latchedPixFmt{0};
+    std::vector<uint8_t> m_latchedBgrFrame;
+    std::deque<std::vector<uint8_t>> m_rxBroadcastQueue;
 
 #if ENABLE_PYTHON_HOT_RELOAD
     V4L2Tools::V4l2Info m_vinfo;

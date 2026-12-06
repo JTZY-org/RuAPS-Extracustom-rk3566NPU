@@ -1,5 +1,6 @@
 #include "UserApp.hpp"
 #include <chrono>
+#include <cstdint>
 #include <deque>
 #include <fstream>
 #include <iostream>
@@ -16,6 +17,22 @@ namespace
     YoloEngine g_yoloEngine;
     RgaProcessor g_rgaProcessor;
     PythonEngine g_pythonEngine;
+    unsigned int g_initPixFmt = 0;
+
+    template <typename FnPtr>
+    inline bool isValidHostCallback(FnPtr fn)
+    {
+        if (fn == nullptr)
+        {
+            return false;
+        }
+        uintptr_t addr = reinterpret_cast<uintptr_t>(fn);
+        if (addr < 0x1000ULL || addr >= 0x0001000000000000ULL || (addr & 0x3ULL) != 0)
+        {
+            return false;
+        }
+        return true;
+    }
 
     int getFlipAngle()
     {
@@ -86,6 +103,7 @@ extern "C" void UserAppInit(V4L2Tools::V4l2Info vinfo)
 {
     try
     {
+        g_initPixFmt = vinfo.PixFormat;
         g_yoloEngine.initialize();
         g_rgaProcessor.initialize(vinfo.ImgWidth, vinfo.ImgHeight, vinfo.PixFormat);
         g_pythonEngine.initialize(vinfo);
@@ -104,8 +122,28 @@ extern "C" void UserAppExChange(UserAppData data)
 {
     try
     {
+        // Guard against host RuAPM_Cli struct layout (ABI) mismatch
+        if ((g_initPixFmt != 0 && data.cameraFrame.width == static_cast<int>(g_initPixFmt)) ||
+            data.cameraFrame.width <= 0 || data.cameraFrame.width > 4096 ||
+            data.cameraFrame.height <= 0 || data.cameraFrame.height > 4096 ||
+            (data.pushBroadcastData != nullptr && !isValidHostCallback(data.pushBroadcastData)) ||
+            (data.getBroadcastRecv != nullptr && !isValidHostCallback(data.getBroadcastRecv)))
+        {
+            static bool s_abiWarned = false;
+            if (!s_abiWarned)
+            {
+                s_abiWarned = true;
+                std::cerr << "[UserApp] ERROR: Host RuAPM_Cli ABI mismatch detected! "
+                          << "(cameraFrame.width=" << data.cameraFrame.width
+                          << ", height=" << data.cameraFrame.height
+                          << "). UserAppExChange disabled to prevent crash; please deploy matching RuAPM_Cli."
+                          << std::endl;
+            }
+            return;
+        }
+
         std::vector<std::vector<uint8_t>> broadcastPackets;
-        if (data.getBroadcastRecv != nullptr)
+        if (isValidHostCallback(data.getBroadcastRecv))
         {
             auto recvQueue = data.getBroadcastRecv();
             for (auto &packet : recvQueue)
@@ -148,18 +186,14 @@ extern "C" void UserAppExChange(UserAppData data)
         }
 
         // 2. Flush completed NPU 0xFE packets on this host thread first
-        size_t flushedFeCount = 0;
-        if (data.pushBroadcastData != nullptr)
+        const auto validPushCallback = isValidHostCallback(data.pushBroadcastData) ? data.pushBroadcastData : nullptr;
+        if (validPushCallback != nullptr)
         {
-            flushedFeCount = ProtocolSerializer::flushPendingOnHostThread(data.pushBroadcastData);
+            ProtocolSerializer::flushPendingOnHostThread(validPushCallback);
         }
 
-        g_pythonEngine.execute(data, broadcastPackets);
-
-        if (flushedFeCount > 0 && data.pushBroadcastData != nullptr)
-        {
-            TrackFeedbackRelay::replayAfterDetections(data.pushBroadcastData);
-        }
+        // 3. Non-blocking bridge to independent 200 Hz Python control thread & 1000 Hz C++ RT smoother
+        g_pythonEngine.onHostFrame(data, broadcastPackets, validPushCallback);
 
         // 3. Submit upright frame to NPU async pipeline
         if (rotatedFrame != nullptr &&
@@ -172,7 +206,7 @@ extern "C" void UserAppExChange(UserAppData data)
             {
                 g_yoloEngine.detectAsync(
                     rotatedFrame, rotatedSize, finalWidth, finalHeight,
-                    [pushCallback = data.pushBroadcastData](const yolo_image_info_t &info)
+                    [pushCallback = validPushCallback](const yolo_image_info_t &info)
                     {
                         try
                         {

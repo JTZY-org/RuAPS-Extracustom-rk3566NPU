@@ -1,21 +1,23 @@
 #include "PythonEngine.hpp"
-#include <iostream>
-#include <vector>
-#include <pthread.h>
-#include <sched.h>
-#include <sys/stat.h>
-#include <fstream>
-#include <cstring>
-#include <filesystem>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <pthread.h>
+#include <sched.h>
 #include <sstream>
+#include <sys/stat.h>
+#include <vector>
+#include "src/control/RealtimeControlSmoother.hpp"
 #include "src/npu/ProtocolSerializer.hpp"
 #include "src/npu/TrackFeedbackRelay.hpp"
 
 namespace
 {
-    // Global function pointer references to be called by CPython bindings
+    // Global function pointer references called by CPython bindings
     void (*g_apmControllerARM)(void) = nullptr;
     void (*g_apmControllerDISARM)(void) = nullptr;
     void (*g_apmControllerPosition)(int, int, int, float, bool) = nullptr;
@@ -26,7 +28,17 @@ namespace
     void (*g_apmControllerPIDSet)(float, float, float, float, float, float,
                                   float, float, float, float, float, float,
                                   float, float, float) = nullptr;
-    void (*g_pushBroadcastData)(std::vector<uint8_t>) = nullptr;
+
+    // 1000 Hz C++ critically-damped smoother feeding the 4~8 kHz host attitude/speed loop
+    RealtimeControlSmoother g_rtSmoother;
+
+    // Thread-safe outgoing broadcast queue drained on the host UserAppExChange thread
+    // (1 0xFD packet popped per host frame so single-slot host buffers never overwrite!)
+    std::mutex g_txBroadcastMu;
+    std::deque<std::vector<uint8_t>> g_txBroadcastQueue;
+    constexpr size_t MAX_TX_QUEUE_DEPTH = 16;
+    constexpr size_t MAX_RX_QUEUE_DEPTH = 64;
+    constexpr long PYTHON_LOOP_PERIOD_NS = 5000000L; // 5.0 ms = 200 Hz
 
     template <typename T>
     inline bool isValidPointer(T *ptr)
@@ -34,12 +46,9 @@ namespace
         if (ptr == nullptr)
             return false;
         uintptr_t val = reinterpret_cast<uintptr_t>(ptr);
-        
-        // 1. Check for standard invalid/sentinel values (-1)
+
         if (val == static_cast<uintptr_t>(-1) || val == 0xffffffff)
             return false;
-            
-        // 2. Filter out typical uninitialized memory filler patterns
         if (val == 0xbebebebebebebebeULL || val == 0xbebebebeULL)
             return false;
         if (val == 0xccccccccccccccccULL || val == 0xccccccccULL)
@@ -50,13 +59,9 @@ namespace
             return false;
         if (val == 0xdeadbeefdeadbeefULL || val == 0xdeadbeefULL)
             return false;
-            
-        // 3. User-space virtual address range check on 64-bit Linux.
-        // Valid user-space addresses are less than 0x0001000000000000ULL (48-bit address space).
-        // Addresses below 0x1000 are reserved/invalid.
         if (val < 0x1000 || val >= 0x0001000000000000ULL)
             return false;
-            
+
         return true;
     }
 
@@ -88,9 +93,56 @@ namespace
     }
 }
 
-// CPython wrappers implementation (all host callbacks wrapped in try/catch so C++ exceptions never cross CPython C frames)
+void PythonEngine::enqueueTxBroadcast(std::vector<uint8_t> packet)
+{
+    if (packet.empty())
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_txBroadcastMu);
+    // Deduplicate same 0xFD subtype in-place so 200 Hz loop never builds stale telemetry lag
+    if (packet.size() >= 2 && packet[0] == 0xFD)
+    {
+        const uint8_t sub = packet[1];
+        for (auto it = g_txBroadcastQueue.begin(); it != g_txBroadcastQueue.end(); ++it)
+        {
+            if (it->size() >= 2 && (*it)[0] == 0xFD && (*it)[1] == sub)
+            {
+                if (sub == 0x06)
+                {
+                    // Urgent target lock status (0xFD 0x06) jumps to front of queue
+                    g_txBroadcastQueue.erase(it);
+                    g_txBroadcastQueue.push_front(std::move(packet));
+                }
+                else
+                {
+                    *it = std::move(packet);
+                }
+                return;
+            }
+        }
+        if (sub == 0x06)
+        {
+            if (g_txBroadcastQueue.size() >= MAX_TX_QUEUE_DEPTH)
+            {
+                g_txBroadcastQueue.pop_back();
+            }
+            g_txBroadcastQueue.push_front(std::move(packet));
+            return;
+        }
+    }
+
+    if (g_txBroadcastQueue.size() >= MAX_TX_QUEUE_DEPTH)
+    {
+        g_txBroadcastQueue.pop_front();
+    }
+    g_txBroadcastQueue.push_back(std::move(packet));
+}
+
+// CPython wrappers implementation
 PyObject *PythonEngine::apm_ARM(PyObject *self, PyObject *args)
 {
+    g_rtSmoother.cancelStreaming();
     if (g_apmControllerARM)
     {
         try
@@ -115,6 +167,7 @@ PyObject *PythonEngine::apm_ARM(PyObject *self, PyObject *args)
 
 PyObject *PythonEngine::apm_DISARM(PyObject *self, PyObject *args)
 {
+    g_rtSmoother.cancelStreaming();
     if (g_apmControllerDISARM)
     {
         try
@@ -156,6 +209,7 @@ PyObject *PythonEngine::apm_Position(PyObject *self, PyObject *args)
         return nullptr;
     }
     bool resetHome = PyObject_IsTrue(resetHomeObj);
+    g_rtSmoother.cancelStreaming();
     if (g_apmControllerPosition)
     {
         try
@@ -191,6 +245,7 @@ PyObject *PythonEngine::apm_GPSPosition(PyObject *self, PyObject *args)
         PyErr_SetString(PyExc_ValueError, "set_gps_position yaw must be finite");
         return nullptr;
     }
+    g_rtSmoother.cancelStreaming();
     if (g_apmControllerGPSPosition)
     {
         try
@@ -215,37 +270,23 @@ PyObject *PythonEngine::apm_GPSPosition(PyObject *self, PyObject *args)
 
 PyObject *PythonEngine::apm_Speed(PyObject *self, PyObject *args)
 {
-    int x, y, z;
-    float yaw;
-    if (!PyArg_ParseTuple(args, "iiif", &x, &y, &z, &yaw))
+    float x, y, z, yaw;
+    if (!PyArg_ParseTuple(args, "ffff", &x, &y, &z, &yaw))
     {
         return nullptr;
     }
-    if (!std::isfinite(yaw))
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || !std::isfinite(yaw))
     {
-        PyErr_SetString(PyExc_ValueError, "set_speed yaw_rate must be finite");
+        PyErr_SetString(PyExc_ValueError, "set_speed arguments must be finite");
         return nullptr;
     }
-    if (g_apmControllerSpeed)
+    if (!g_apmControllerSpeed)
     {
-        try
-        {
-            g_apmControllerSpeed(x, y, z, yaw);
-            Py_RETURN_NONE;
-        }
-        catch (const std::exception &e)
-        {
-            PyErr_SetString(PyExc_RuntimeError, e.what());
-            return nullptr;
-        }
-        catch (...)
-        {
-            PyErr_SetString(PyExc_RuntimeError, "C++ exception in APMControllerSpeed");
-            return nullptr;
-        }
+        PyErr_SetString(PyExc_RuntimeError, "APMControllerSpeed pointer is null");
+        return nullptr;
     }
-    PyErr_SetString(PyExc_RuntimeError, "APMControllerSpeed pointer is null");
-    return nullptr;
+    g_rtSmoother.setSpeedTarget(x, y, z, yaw);
+    Py_RETURN_NONE;
 }
 
 PyObject *PythonEngine::apm_Servo(PyObject *self, PyObject *args)
@@ -310,28 +351,15 @@ PyObject *PythonEngine::apm_CBTRSet(PyObject *self, PyObject *args, PyObject *kw
         PyErr_SetString(PyExc_ValueError, "set_cbtr arguments must be finite");
         return nullptr;
     }
-    if (g_apmControllerCBTRSet)
+    if (!g_apmControllerCBTRSet)
     {
-        try
-        {
-            g_apmControllerCBTRSet(angleRatePitch, angleRateRoll, angleRateYaw,
-                                   anglePitch, angleRoll, angleYaw,
-                                   throttle);
-            Py_RETURN_NONE;
-        }
-        catch (const std::exception &e)
-        {
-            PyErr_SetString(PyExc_RuntimeError, e.what());
-            return nullptr;
-        }
-        catch (...)
-        {
-            PyErr_SetString(PyExc_RuntimeError, "C++ exception in APMControllerCBTRSet");
-            return nullptr;
-        }
+        PyErr_SetString(PyExc_RuntimeError, "APMControllerCBTRSet pointer is null");
+        return nullptr;
     }
-    PyErr_SetString(PyExc_RuntimeError, "APMControllerCBTRSet pointer is null");
-    return nullptr;
+    g_rtSmoother.setCbtrTarget(angleRatePitch, angleRateRoll, angleRateYaw,
+                               anglePitch, angleRoll, angleYaw,
+                               throttle);
+    Py_RETURN_NONE;
 }
 
 PyObject *PythonEngine::apm_PIDSet(PyObject *self, PyObject *args, PyObject *kwargs)
@@ -409,33 +437,13 @@ PyObject *PythonEngine::apm_PushBroadcast(PyObject *self, PyObject *args)
     {
         return nullptr;
     }
-    if (g_pushBroadcastData)
-    {
-        try
-        {
-            std::vector<uint8_t> vec((uint8_t *)view.buf, (uint8_t *)view.buf + view.len);
-            g_pushBroadcastData(vec);
-            // Remember 0xFD 0x01 (track), 0xFD 0x04 (motor), 0xFD 0x05 (box) to replay if 0xFE was flushed.
-            TrackFeedbackRelay::noteFromPython(vec);
-            PyBuffer_Release(&view);
-            Py_RETURN_NONE;
-        }
-        catch (const std::exception &e)
-        {
-            PyBuffer_Release(&view);
-            PyErr_SetString(PyExc_RuntimeError, e.what());
-            return nullptr;
-        }
-        catch (...)
-        {
-            PyBuffer_Release(&view);
-            PyErr_SetString(PyExc_RuntimeError, "C++ exception in pushBroadcastData");
-            return nullptr;
-        }
-    }
+    std::vector<uint8_t> vec((uint8_t *)view.buf, (uint8_t *)view.buf + view.len);
     PyBuffer_Release(&view);
-    PyErr_SetString(PyExc_RuntimeError, "pushBroadcastData pointer is null");
-    return nullptr;
+
+    // Queue safely for paced host-thread transmission (never call host pushBroadcastData cross-thread!)
+    TrackFeedbackRelay::noteFromPython(vec);
+    enqueueTxBroadcast(std::move(vec));
+    Py_RETURN_NONE;
 }
 
 static PyMethodDef APMMethods[] = {
@@ -443,11 +451,11 @@ static PyMethodDef APMMethods[] = {
     {"disarm", PythonEngine::apm_DISARM, METH_NOARGS, "Disarm the flight controller immediately"},
     {"set_position", PythonEngine::apm_Position, METH_VARARGS, "Set flight controller target position in cm (x, y, z, yawdeg_+-180, resetHome)"},
     {"set_gps_position", PythonEngine::apm_GPSPosition, METH_VARARGS, "Set flight controller target GPS position (lat_1e-7, lng_1e-7, yawdeg_+-180, alt)"},
-    {"set_speed", PythonEngine::apm_Speed, METH_VARARGS, "Set flight controller body-frame speed in cm/s (x, y, z, yaw_rate_deg_s)"},
+    {"set_speed", PythonEngine::apm_Speed, METH_VARARGS, "Set flight controller body-frame target speed (x_cm_s, y_cm_s, z_cm_s, yaw_rate_deg_s) smoothed at 1000 Hz"},
     {"set_servo", PythonEngine::apm_Servo, METH_VARARGS, "Set servo output (pin, pwm_1000_2000)"},
-    {"set_cbtr", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(PythonEngine::apm_CBTRSet)), METH_VARARGS | METH_KEYWORDS, "Set CBTR attitude/rate/throttle control (angle_rate_pitch, angle_rate_roll, angle_rate_yaw, angle_pitch, angle_roll, angle_yaw, throttle)"},
-    {"set_pid", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(PythonEngine::apm_PIDSet)), METH_VARARGS | METH_KEYWORDS, "Set flight controller PID gains (angle_lim_gain_*, angle_gain_*, p_set_*, i_set_*, d_set_* for pitch, roll, yaw)"},
-    {"push_broadcast", PythonEngine::apm_PushBroadcast, METH_VARARGS, "Push broadcast data"},
+    {"set_cbtr", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(PythonEngine::apm_CBTRSet)), METH_VARARGS | METH_KEYWORDS, "Set CBTR attitude/rate/throttle control smoothed at 1000 Hz"},
+    {"set_pid", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(PythonEngine::apm_PIDSet)), METH_VARARGS | METH_KEYWORDS, "Set flight controller PID gains"},
+    {"push_broadcast", PythonEngine::apm_PushBroadcast, METH_VARARGS, "Queue broadcast packet for host-thread TX"},
     {NULL, NULL, 0, NULL}};
 
 static struct PyModuleDef apmmodule = {
@@ -482,119 +490,134 @@ PythonEngine::~PythonEngine()
 
 bool PythonEngine::initialize(const V4L2Tools::V4l2Info &vinfo)
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_initialized)
-        return true;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_initialized)
+            return true;
 
 #if ENABLE_PYTHON_HOT_RELOAD
-    m_vinfo = vinfo;
+        m_vinfo = vinfo;
+#endif
+        m_latchedWidth = vinfo.ImgWidth > 0 ? vinfo.ImgWidth : 1920;
+        m_latchedHeight = vinfo.ImgHeight > 0 ? vinfo.ImgHeight : 1080;
+        m_latchedPixFmt = vinfo.PixFormat;
+
+        std::cout << "[PythonEngine] Registering APM module & Initializing Python..." << std::endl;
+        bool initializedHere = false;
+        PyGILState_STATE gstate = PyGILState_UNLOCKED;
+        if (!Py_IsInitialized())
+        {
+            PyImport_AppendInittab("apm", PyInit_apm);
+            Py_Initialize();
+            initializedHere = true;
+        }
+        else
+        {
+            gstate = PyGILState_Ensure();
+        }
+
+        PyRun_SimpleString("import sys; sys.path.append('/etc/rknn'); sys.path.append('.')");
+
+        m_pythonModule = PyImport_ImportModule("user_app");
+        if (m_pythonModule != nullptr)
+        {
+            g_pythonInitFunc = PyObject_GetAttrString(m_pythonModule, "init");
+            g_pythonExchangeFunc = PyObject_GetAttrString(m_pythonModule, "exchange");
+
+            if (g_pythonInitFunc && PyCallable_Check(g_pythonInitFunc))
+            {
+                std::cout << "[PythonEngine] Calling Python init()..." << std::endl;
+                PyObject *pArgs = Py_BuildValue("(iii)", vinfo.ImgWidth, vinfo.ImgHeight, vinfo.PixFormat);
+                if (pArgs)
+                {
+                    PyObject *pValue = PyObject_CallObject(g_pythonInitFunc, pArgs);
+                    if (!pValue)
+                    {
+                        safePrintPythonError("init");
+                    }
+                    Py_DECREF(pArgs);
+                    Py_XDECREF(pValue);
+                }
+                else
+                {
+                    safePrintPythonError("init_args");
+                }
+            }
+
+#if ENABLE_PYTHON_HOT_RELOAD
+            PyObject *pFileObj = PyObject_GetAttrString(m_pythonModule, "__file__");
+            if (pFileObj)
+            {
+                const char *pathStr = PyUnicode_AsUTF8(pFileObj);
+                if (pathStr)
+                {
+                    m_scriptPath = pathStr;
+                }
+                Py_DECREF(pFileObj);
+            }
+            if (m_scriptPath.empty())
+            {
+                m_scriptPath = "/etc/rknn/user_app.py";
+            }
+            if (m_scriptPath.size() > 4 && m_scriptPath.substr(m_scriptPath.size() - 4) == ".pyc")
+            {
+                m_scriptPath = m_scriptPath.substr(0, m_scriptPath.size() - 1);
+            }
+
+            m_lastFingerprint = getDirectoryFingerprint();
+            m_pendingFingerprint = 0;
+            m_lastCheckTime = std::chrono::steady_clock::now();
+            std::cout << "[PythonEngine] Monitoring Python scripts around: " << m_scriptPath
+                      << " (initial fingerprint: 0x" << std::hex << m_lastFingerprint << std::dec << ")" << std::endl;
 #endif
 
-    std::cout << "[PythonEngine] Registering APM module & Initializing Python..." << std::endl;
-    bool initializedHere = false;
-    PyGILState_STATE gstate = PyGILState_UNLOCKED;
-    if (!Py_IsInitialized())
-    {
-        PyImport_AppendInittab("apm", PyInit_apm);
-        Py_Initialize();
-        initializedHere = true;
-    }
-    else
-    {
-        gstate = PyGILState_Ensure();
-    }
-
-    PyRun_SimpleString("import sys; sys.path.append('/etc/rknn'); sys.path.append('.')");
-
-    m_pythonModule = PyImport_ImportModule("user_app");
-    if (m_pythonModule != nullptr)
-    {
-        g_pythonInitFunc = PyObject_GetAttrString(m_pythonModule, "init");
-        g_pythonExchangeFunc = PyObject_GetAttrString(m_pythonModule, "exchange");
-
-        if (g_pythonInitFunc && PyCallable_Check(g_pythonInitFunc))
-        {
-            std::cout << "[PythonEngine] Calling Python init()..." << std::endl;
-            PyObject *pArgs = Py_BuildValue("(iii)", vinfo.ImgWidth, vinfo.ImgHeight, vinfo.PixFormat);
-            if (pArgs)
+            m_initialized = true;
+            if (initializedHere)
             {
-                PyObject *pValue = PyObject_CallObject(g_pythonInitFunc, pArgs);
-                if (!pValue)
-                {
-                    safePrintPythonError("init");
-                }
-                Py_DECREF(pArgs);
-                Py_XDECREF(pValue);
+                m_mainThreadState = PyEval_SaveThread(); // Release GIL for worker thread!
             }
             else
             {
-                safePrintPythonError("init_args");
+                PyGILState_Release(gstate);
             }
         }
-
-#if ENABLE_PYTHON_HOT_RELOAD
-        // Determine real script file path for hot reload
-        PyObject *pFileObj = PyObject_GetAttrString(m_pythonModule, "__file__");
-        if (pFileObj)
+        else
         {
-            const char *pathStr = PyUnicode_AsUTF8(pFileObj);
-            if (pathStr)
+            safePrintPythonError("import user_app");
+            std::cerr << "[PythonEngine] Failed to import Python module 'user_app'" << std::endl;
+            if (initializedHere)
             {
-                m_scriptPath = pathStr;
+                m_mainThreadState = PyEval_SaveThread();
             }
-            Py_DECREF(pFileObj);
+            else
+            {
+                PyGILState_Release(gstate);
+            }
+            return false;
         }
-        if (m_scriptPath.empty())
-        {
-            m_scriptPath = "/etc/rknn/user_app.py";
-        }
-        if (m_scriptPath.size() > 4 && m_scriptPath.substr(m_scriptPath.size() - 4) == ".pyc")
-        {
-            m_scriptPath = m_scriptPath.substr(0, m_scriptPath.size() - 1);
-        }
-
-        m_lastFingerprint = getDirectoryFingerprint();
-        m_pendingFingerprint = 0;
-        m_lastCheckTime = std::chrono::steady_clock::now();
-        std::cout << "[PythonEngine] Monitoring Python scripts around: " << m_scriptPath
-                  << " (initial fingerprint: 0x" << std::hex << m_lastFingerprint << std::dec << ")" << std::endl;
-#endif
-
-        m_initialized = true;
-        if (initializedHere)
-        {
-            m_mainThreadState = PyEval_SaveThread(); // Release GIL
-        }
-        else
-        {
-            PyGILState_Release(gstate);
-        }
-        return true;
     }
-    else
-    {
-        safePrintPythonError("import user_app");
-        std::cerr << "[PythonEngine] Failed to import Python module 'user_app'" << std::endl;
-        // CRASH-07 fix: ALWAYS release GIL on error path so other threads calling PyGILState_Ensure never deadlock
-        if (initializedHere)
-        {
-            m_mainThreadState = PyEval_SaveThread();
-        }
-        else
-        {
-            PyGILState_Release(gstate);
-        }
-        return false;
-    }
+
+    // Launch 1000 Hz C++ RT output smoother + 200 Hz independent Python control thread
+    g_rtSmoother.start();
+    m_threadsRunning.store(true, std::memory_order_release);
+    m_controlThread = std::thread(&PythonEngine::controlThreadLoop, this);
+    return true;
 }
 
 void PythonEngine::cleanup()
 {
+    // Stop worker threads BEFORE acquiring m_mutex so runSingleTick can never deadlock!
+    m_threadsRunning.store(false, std::memory_order_release);
+    if (m_controlThread.joinable())
+    {
+        m_controlThread.join();
+    }
+    g_rtSmoother.stop();
+
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_initialized)
         return;
 
-    // Use PyGILState to safely decrement reference counts on any thread
     PyGILState_STATE gstate = PyGILState_Ensure();
 
     Py_XDECREF(g_pythonInitFunc);
@@ -607,7 +630,7 @@ void PythonEngine::cleanup()
 
     PyGILState_Release(gstate);
 
-    std::cout << "[PythonEngine] Cleaned up Python references." << std::endl;
+    std::cout << "[PythonEngine] Cleaned up Python references & RT threads." << std::endl;
     m_initialized = false;
 #if ENABLE_PYTHON_HOT_RELOAD
     m_scriptPath.clear();
@@ -615,6 +638,140 @@ void PythonEngine::cleanup()
     m_pendingFingerprint = 0;
     m_pendingChangeTime = std::chrono::steady_clock::time_point::min();
 #endif
+}
+
+void PythonEngine::onHostFrame(const UserAppData &data,
+                               const std::vector<std::vector<uint8_t>> &broadcastPackets,
+                               const std::function<void(std::vector<uint8_t>)> &pushCallback)
+{
+    // 1. Update 1000 Hz C++ RT smoother host pointers
+    const bool *disarmPtr = isValidPointer(data.APMData._SYS_DISARMFlag) ? data.APMData._SYS_DISARMFlag : nullptr;
+    g_rtSmoother.updateHostPointers(data.APMData.APMControllerSpeed,
+                                    data.APMData.APMControllerCBTRSet,
+                                    disarmPtr);
+
+    // 2. Latch live APMData pointers & incoming broadcast packets without touching Python GIL
+    {
+        std::lock_guard<std::mutex> lock(m_ioMutex);
+        m_latchedApmData = data.APMData;
+        m_latchedWidth = data.cameraFrame.width;
+        m_latchedHeight = data.cameraFrame.height;
+        m_latchedPixFmt = data.cameraFrame.pixfmt;
+        if (data.cameraFrame.data != nullptr && data.cameraFrame.size > 0 && data.cameraFrame.size <= MAX_FRAME_BYTES)
+        {
+            m_latchedBgrFrame.assign(data.cameraFrame.data, data.cameraFrame.data + data.cameraFrame.size);
+        }
+        else if (!m_latchedBgrFrame.empty())
+        {
+            m_latchedBgrFrame.clear();
+        }
+
+        for (const auto &pkt : broadcastPackets)
+        {
+            if (m_rxBroadcastQueue.size() >= MAX_RX_QUEUE_DEPTH)
+            {
+                m_rxBroadcastQueue.pop_front();
+            }
+            m_rxBroadcastQueue.push_back(pkt);
+        }
+        m_hasHostContext = true;
+    }
+
+    // 3. Pop and transmit at most ONE queued 0xFD packet per host frame (prevents single-slot overwrite!)
+    if (pushCallback)
+    {
+        std::vector<uint8_t> nextTx;
+        {
+            std::lock_guard<std::mutex> lock(g_txBroadcastMu);
+            if (!g_txBroadcastQueue.empty())
+            {
+                nextTx = std::move(g_txBroadcastQueue.front());
+                g_txBroadcastQueue.pop_front();
+            }
+        }
+        if (!nextTx.empty())
+        {
+            pushCallback(std::move(nextTx));
+        }
+    }
+}
+
+void PythonEngine::controlThreadLoop()
+{
+    pthread_t self = pthread_self();
+    pthread_setname_np(self, "uapp_py200hz");
+
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(2, &cpuset);
+    if (pthread_setaffinity_np(self, sizeof(cpu_set_t), &cpuset) == 0)
+    {
+        std::cout << "[PythonEngine] Bound 200 Hz independent Python control thread to CPU 2" << std::endl;
+    }
+
+    sched_param sch{};
+    sch.sched_priority = 60; // Below 1000 Hz C++ smoother (prio 80) and CPU3 inner flight loop (95-99)
+    if (pthread_setschedparam(self, SCHED_FIFO, &sch) == 0)
+    {
+        std::cout << "[PythonEngine] 200 Hz Python control thread running with SCHED_FIFO prio 60" << std::endl;
+    }
+    m_affinitySet = true;
+
+    timespec nextWake{};
+    clock_gettime(CLOCK_MONOTONIC, &nextWake);
+
+    while (m_threadsRunning.load(std::memory_order_acquire))
+    {
+        nextWake.tv_nsec += PYTHON_LOOP_PERIOD_NS;
+        while (nextWake.tv_nsec >= 1000000000L)
+        {
+            nextWake.tv_nsec -= 1000000000L;
+            nextWake.tv_sec += 1;
+        }
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &nextWake, nullptr);
+
+        if (!m_threadsRunning.load(std::memory_order_relaxed))
+        {
+            break;
+        }
+
+        ControllerData apmSnap{};
+        int width = 1920;
+        int height = 1080;
+        unsigned int pixfmt = 0;
+        std::vector<uint8_t> bgrSnap;
+        std::vector<std::vector<uint8_t>> rxPackets;
+        bool ready = false;
+
+        {
+            std::lock_guard<std::mutex> lock(m_ioMutex);
+            ready = m_hasHostContext;
+            if (ready)
+            {
+                apmSnap = m_latchedApmData;
+                width = m_latchedWidth;
+                height = m_latchedHeight;
+                pixfmt = m_latchedPixFmt;
+                if (!m_latchedBgrFrame.empty())
+                {
+                    bgrSnap = m_latchedBgrFrame;
+                }
+                if (!m_rxBroadcastQueue.empty())
+                {
+                    rxPackets.assign(std::make_move_iterator(m_rxBroadcastQueue.begin()),
+                                     std::make_move_iterator(m_rxBroadcastQueue.end()));
+                    m_rxBroadcastQueue.clear();
+                }
+            }
+        }
+
+        if (!ready)
+        {
+            continue;
+        }
+
+        runSingleTick(apmSnap, width, height, pixfmt, bgrSnap, rxPackets);
+    }
 }
 
 PyObject *PythonEngine::packFloatArray(float *const *arr, int size)
@@ -793,7 +950,7 @@ PyObject *PythonEngine::buildTelemetryDict(const ControllerData &apmData, const 
         }
     };
 
-    // Populate values
+    // Populate live real-time host telemetry values
     add_int("accel_clipped_times", apmData._Accel_ClippedTimes);
     add_float("accel_gforce", apmData._Accel_GForce);
     add_float("baro_temp", apmData._Baro_Temp);
@@ -815,7 +972,6 @@ PyObject *PythonEngine::buildTelemetryDict(const ControllerData &apmData, const 
     add_float("battery_voltage_single", apmData._Battery_Voltage_Single);
     add_double("cpu_temp", apmData._CPU_Core_Temp);
 
-    // Arrays
     add_array("accel_acceleration", packFloatArray(apmData._Accel_Accelration, 3));
     add_array("accel_vibe", packFloatArray(apmData._Accel_VIBE, 3));
     add_array("accel_raw_g", packIntArray(apmData._Accel_RawG, 3));
@@ -832,21 +988,15 @@ PyObject *PythonEngine::buildTelemetryDict(const ControllerData &apmData, const 
     add_array("rc_channel_raw", packIntArray(apmData._RC_Channel_Raw, 16));
     add_array("ef_channel_raw", packIntArray(apmData._EF_Channel_Raw, 16));
 
-    // Broadcast received packets
     PyObject *pList = PyList_New(broadcastPackets.size());
     if (pList)
     {
         for (size_t i = 0; i < broadcastPackets.size(); ++i)
         {
-            PyObject *pBytes = nullptr;
-            if (broadcastPackets[i].empty())
-            {
-                pBytes = PyBytes_FromStringAndSize("", 0);
-            }
-            else
-            {
-                pBytes = PyBytes_FromStringAndSize((const char *)broadcastPackets[i].data(), static_cast<Py_ssize_t>(broadcastPackets[i].size()));
-            }
+            PyObject *pBytes = broadcastPackets[i].empty()
+                ? PyBytes_FromStringAndSize("", 0)
+                : PyBytes_FromStringAndSize((const char *)broadcastPackets[i].data(),
+                                            static_cast<Py_ssize_t>(broadcastPackets[i].size()));
             if (!pBytes)
             {
                 PyErr_Clear();
@@ -863,7 +1013,6 @@ PyObject *PythonEngine::buildTelemetryDict(const ControllerData &apmData, const 
         PyErr_Clear();
     }
 
-    // Pack latest NPU detections
     std::vector<TrackedBox> latestDets = ProtocolSerializer::getLatestDetections();
     PyObject *pDetsList = PyList_New(latestDets.size());
     if (pDetsList)
@@ -917,7 +1066,7 @@ PyObject *PythonEngine::buildTelemetryDict(const ControllerData &apmData, const 
 #if ENABLE_PYTHON_HOT_RELOAD
 uint64_t PythonEngine::getDirectoryFingerprint() const
 {
-    uint64_t hash = 14695981039346656037ULL; // FNV-1a 64-bit offset basis
+    uint64_t hash = 14695981039346656037ULL;
     try
     {
         std::filesystem::path p(m_scriptPath);
@@ -943,31 +1092,22 @@ uint64_t PythonEngine::getDirectoryFingerprint() const
                 struct stat st;
                 if (stat(filePath.c_str(), &st) == 0)
                 {
-                    // Mix filename
                     for (char c : filePath)
                     {
                         hash ^= static_cast<uint64_t>(c);
                         hash *= 1099511628211ULL;
                     }
-                    // Mix mtime (seconds) - detects if newer OR older!
-                    uint64_t mtimeSec = static_cast<uint64_t>(st.st_mtime);
-                    hash ^= mtimeSec;
+                    hash ^= static_cast<uint64_t>(st.st_mtime);
                     hash *= 1099511628211ULL;
-
-                    // Mix size
-                    uint64_t fsize = static_cast<uint64_t>(st.st_size);
-                    hash ^= fsize;
+                    hash ^= static_cast<uint64_t>(st.st_size);
                     hash *= 1099511628211ULL;
-
-                    // Mix inode (detects replacement via scp, mv, opkg)
-                    uint64_t inodeNum = static_cast<uint64_t>(st.st_ino);
-                    hash ^= inodeNum;
+                    hash ^= static_cast<uint64_t>(st.st_ino);
                     hash *= 1099511628211ULL;
                 }
             }
         }
     }
-    catch (const std::exception &e)
+    catch (const std::exception &)
     {
         struct stat st;
         if (stat(m_scriptPath.c_str(), &st) == 0)
@@ -982,7 +1122,6 @@ uint64_t PythonEngine::getDirectoryFingerprint() const
 
 bool PythonEngine::checkAndReloadPython(const ControllerData &apmData)
 {
-    // CRASH-07 fix: NEVER scan or hot-reload while armed (or when disarm state is unknown)
     if (!isValidPointer(apmData._SYS_DISARMFlag) || !(*apmData._SYS_DISARMFlag))
     {
         return false;
@@ -1004,35 +1143,29 @@ bool PythonEngine::checkAndReloadPython(const ControllerData &apmData)
         return false;
     }
 
-    // No modifications detected
     if (currentFingerprint == m_lastFingerprint)
     {
         m_pendingFingerprint = 0;
         return false;
     }
 
-    // A change is detected (fingerprint is different from loaded version, newer or older)
     if (currentFingerprint != m_pendingFingerprint)
     {
         m_pendingFingerprint = currentFingerprint;
         m_pendingChangeTime = now;
         std::cout << "[PythonEngine] Detected script modification (fingerprint changed: 0x"
                   << std::hex << currentFingerprint << std::dec
-                  << "). Waiting " << HOT_RELOAD_SETTLE_SECONDS 
+                  << "). Waiting " << HOT_RELOAD_SETTLE_SECONDS
                   << "s for writes/transfers to settle..." << std::endl;
         return false;
     }
 
-    // Fingerprint has remained stable. Check if settle period has elapsed
     auto elapsedSec = std::chrono::duration_cast<std::chrono::seconds>(now - m_pendingChangeTime).count();
     if (elapsedSec < HOT_RELOAD_SETTLE_SECONDS)
     {
-        // Still within quiet debounce window
         return false;
     }
 
-    // Settle period passed with zero further write activity!
-    // Check main script size to prevent reading during truncated write
     struct stat st;
     if (stat(m_scriptPath.c_str(), &st) != 0 || st.st_size <= 0)
     {
@@ -1041,9 +1174,10 @@ bool PythonEngine::checkAndReloadPython(const ControllerData &apmData)
         return false;
     }
 
-    std::cout << "[PythonEngine] Settle period (" << HOT_RELOAD_SETTLE_SECONDS 
+    std::cout << "[PythonEngine] Settle period (" << HOT_RELOAD_SETTLE_SECONDS
               << "s) passed. Performing safe hot-reload..." << std::endl;
 
+    g_rtSmoother.cancelStreaming();
     bool success = reloadModule();
     if (success)
     {
@@ -1065,7 +1199,6 @@ bool PythonEngine::reloadModule()
 {
     PyGILState_STATE gstate = PyGILState_Ensure();
 
-    // 1. Syntax check on main script before reload using Py_CompileString
     std::ifstream file(m_scriptPath);
     if (!file.is_open())
     {
@@ -1086,7 +1219,6 @@ bool PythonEngine::reloadModule()
     }
     Py_DECREF(compiledCode);
 
-    // 2. Call optional cleanup() on existing module
     if (m_pythonModule)
     {
         PyObject *pCleanup = PyObject_GetAttrString(m_pythonModule, "cleanup");
@@ -1099,13 +1231,11 @@ bool PythonEngine::reloadModule()
         PyErr_Clear();
     }
 
-    // 3. Release old function pointers
     Py_XDECREF(g_pythonInitFunc);
     Py_XDECREF(g_pythonExchangeFunc);
     g_pythonInitFunc = nullptr;
     g_pythonExchangeFunc = nullptr;
 
-    // 3.5. Dynamically evict all project submodules from sys.modules so they reload cleanly from disk
     try
     {
         std::filesystem::path scriptP(m_scriptPath);
@@ -1164,16 +1294,13 @@ bool PythonEngine::reloadModule()
         std::cerr << "[PythonEngine] Warning during submodule eviction: " << e.what() << std::endl;
     }
 
-    // Ensure error indicator is completely clear before invoking reload
     PyErr_Clear();
 
-    // 4. Reload module
     PyObject *reloaded = PyImport_ReloadModule(m_pythonModule);
     if (!reloaded)
     {
         std::cerr << "[PythonEngine] PyImport_ReloadModule failed:" << std::endl;
         safePrintPythonError("reload_module");
-        // Restore function pointers from existing module reference if possible
         if (m_pythonModule)
         {
             g_pythonInitFunc = PyObject_GetAttrString(m_pythonModule, "init");
@@ -1186,11 +1313,9 @@ bool PythonEngine::reloadModule()
     Py_XDECREF(m_pythonModule);
     m_pythonModule = reloaded;
 
-    // 5. Re-bind function pointers
     g_pythonInitFunc = PyObject_GetAttrString(m_pythonModule, "init");
     g_pythonExchangeFunc = PyObject_GetAttrString(m_pythonModule, "exchange");
 
-    // 6. Call new init()
     if (g_pythonInitFunc && PyCallable_Check(g_pythonInitFunc))
     {
         std::cout << "[PythonEngine] Calling reloaded Python init()..." << std::endl;
@@ -1205,7 +1330,10 @@ bool PythonEngine::reloadModule()
 }
 #endif
 
-bool PythonEngine::execute(const UserAppData &data, const std::vector<std::vector<uint8_t>> &broadcastPackets)
+bool PythonEngine::runSingleTick(const ControllerData &apmData,
+                                 int width, int height, unsigned int pixfmt,
+                                 const std::vector<uint8_t> &bgrFrame,
+                                 const std::vector<std::vector<uint8_t>> &rxPackets)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_initialized)
@@ -1214,8 +1342,7 @@ bool PythonEngine::execute(const UserAppData &data, const std::vector<std::vecto
     }
 
 #if ENABLE_PYTHON_HOT_RELOAD
-    // Safe dynamic hot-reload check
-    checkAndReloadPython(data.APMData);
+    checkAndReloadPython(apmData);
 #endif
 
     if (!g_pythonExchangeFunc || !PyCallable_Check(g_pythonExchangeFunc))
@@ -1223,49 +1350,21 @@ bool PythonEngine::execute(const UserAppData &data, const std::vector<std::vecto
         return false;
     }
 
-    if (!m_affinitySet)
-    {
-        cpu_set_t cpuset;
-        CPU_ZERO(&cpuset);
-        CPU_SET(2, &cpuset); // Bind to CPU 2
-        pthread_t current_thread = pthread_self();
-        int rc = pthread_setaffinity_np(current_thread, sizeof(cpu_set_t), &cpuset);
-        if (rc == 0)
-        {
-            std::cout << "[PythonEngine] Successfully bound Python execution thread to CPU 2" << std::endl;
-        }
-        else
-        {
-            std::cerr << "[PythonEngine] Failed to bind Python execution thread to CPU 2, error: " << rc << std::endl;
-        }
-        m_affinitySet = true;
-    }
+    g_apmControllerARM = apmData.APMControllerARM;
+    g_apmControllerDISARM = apmData.APMControllerDISARM;
+    g_apmControllerPosition = apmData.APMControllerPosition;
+    g_apmControllerGPSPosition = apmData.APMControllerGPSPosition;
+    g_apmControllerSpeed = apmData.APMControllerSpeed;
+    g_apmControllerServo = apmData.APMControllerServo;
+    g_apmControllerCBTRSet = apmData.APMControllerCBTRSet;
+    g_apmControllerPIDSet = apmData.APMControllerPIDSet;
 
-    // Set callback pointers globally
-    g_apmControllerARM = data.APMData.APMControllerARM;
-    g_apmControllerDISARM = data.APMData.APMControllerDISARM;
-    g_apmControllerPosition = data.APMData.APMControllerPosition;
-    g_apmControllerGPSPosition = data.APMData.APMControllerGPSPosition;
-    g_apmControllerSpeed = data.APMData.APMControllerSpeed;
-    g_apmControllerServo = data.APMData.APMControllerServo;
-    g_apmControllerCBTRSet = data.APMData.APMControllerCBTRSet;
-    g_apmControllerPIDSet = data.APMData.APMControllerPIDSet;
-    g_pushBroadcastData = data.pushBroadcastData;
-
-    // Ensure we hold the GIL when calling Python C APIs
     PyGILState_STATE gstate = PyGILState_Ensure();
 
-    // Pack telemetry and camera frame data safely (CRASH-05: never pass NULL + non-zero size to PyBytes_FromStringAndSize)
-    PyObject *pTelemetry = buildTelemetryDict(data.APMData, broadcastPackets);
-    PyObject *pFrameBytes = nullptr;
-    if (data.cameraFrame.data != nullptr && data.cameraFrame.size > 0 && data.cameraFrame.size <= MAX_FRAME_BYTES)
-    {
-        pFrameBytes = PyBytes_FromStringAndSize((const char *)data.cameraFrame.data, static_cast<Py_ssize_t>(data.cameraFrame.size));
-    }
-    else
-    {
-        pFrameBytes = PyBytes_FromStringAndSize("", 0);
-    }
+    PyObject *pTelemetry = buildTelemetryDict(apmData, rxPackets);
+    PyObject *pFrameBytes = (!bgrFrame.empty() && bgrFrame.size() <= MAX_FRAME_BYTES)
+        ? PyBytes_FromStringAndSize((const char *)bgrFrame.data(), static_cast<Py_ssize_t>(bgrFrame.size()))
+        : PyBytes_FromStringAndSize("", 0);
 
     if (!pTelemetry || !pFrameBytes)
     {
@@ -1276,8 +1375,7 @@ bool PythonEngine::execute(const UserAppData &data, const std::vector<std::vecto
         return false;
     }
 
-    // Pass args (frame_bytes, width, height, pixfmt, telemetry)
-    PyObject *pArgs = Py_BuildValue("(OiiiO)", pFrameBytes, data.cameraFrame.width, data.cameraFrame.height, data.cameraFrame.pixfmt, pTelemetry);
+    PyObject *pArgs = Py_BuildValue("(OiiiO)", pFrameBytes, width, height, static_cast<int>(pixfmt), pTelemetry);
     PyObject *pValue = nullptr;
     if (pArgs)
     {
@@ -1309,6 +1407,11 @@ bool PythonEngine::execute(const UserAppData &data, const std::vector<std::vecto
     Py_XDECREF(pValue);
 
     PyGILState_Release(gstate);
-
     return (pValue != nullptr);
+}
+
+bool PythonEngine::execute(const UserAppData &data, const std::vector<std::vector<uint8_t>> &broadcastPackets)
+{
+    onHostFrame(data, broadcastPackets, data.pushBroadcastData);
+    return true;
 }

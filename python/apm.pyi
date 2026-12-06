@@ -75,13 +75,13 @@ def set_gps_position(lat: int, lng: int, yawdeg: float, alt: int) -> None:
     """
     ...
 
-def set_speed(x: int, y: int, z: int, yaw_rate_deg_s: float) -> None:
+def set_speed(x: float, y: float, z: float, yaw_rate_deg_s: float) -> None:
     """
-    Set flight controller body-frame speed and yaw rate.
-    :param x: Body frame forward speed in cm/s
-    :param y: Body frame rightward speed in cm/s
-    :param z: Body frame downward speed in cm/s (positive = descent)
-    :param yaw_rate_deg_s: Yaw rate angular velocity in deg/s (NOT angle)
+    Set flight controller body-frame target speed and yaw rate (smoothed at 1000 Hz in C++).
+    :param x: Body frame forward speed in cm/s (float or int)
+    :param y: Body frame lateral speed in cm/s (float or int)
+    :param z: Body frame downward speed in cm/s (positive = descent, float or int)
+    :param yaw_rate_deg_s: Yaw rate angular velocity in deg/s (float, NOT angle)
     """
     ...
 

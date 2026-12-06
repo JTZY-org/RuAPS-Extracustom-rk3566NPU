@@ -108,7 +108,7 @@ public:
                                  const std::function<void(std::vector<uint8_t>)> &pushCallback,
                                  const YoloEngine &yoloEngine)
     {
-        static SortTracker tracker(5, 1, 0.3f);
+        static SortTracker tracker(30, 3, 0.20f);
         static std::mutex trackerMutex;
 
         std::vector<yolo_det_t> currentDets;

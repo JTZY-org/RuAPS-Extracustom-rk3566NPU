@@ -8,6 +8,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <sys/ioctl.h>
+#include <linux/dma-buf.h>
 
 static pthread_mutex_t g_rga_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -708,7 +710,16 @@ static int convert_image_rga(image_buffer_t* src_img, image_buffer_t* dst_img, i
     if (drect.width != dstWidth || drect.height != dstHeight) {
         if (dst != NULL) {
             size_t dst_size = get_image_size(dst_img);
-            memset(dst, color, dst_size);
+            if (dst_fd > 0) {
+                struct dma_buf_sync s_w_start = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE };
+                struct dma_buf_sync s_w_end   = { DMA_BUF_SYNC_END   | DMA_BUF_SYNC_WRITE };
+                ioctl(dst_fd, DMA_BUF_IOCTL_SYNC, &s_w_start);
+                memset(dst, color, dst_size);
+                // Critical: flush dirty '114' gray cache lines to DDR BEFORE RGA DMA writes the center image!
+                ioctl(dst_fd, DMA_BUF_IOCTL_SYNC, &s_w_end);
+            } else {
+                memset(dst, color, dst_size);
+            }
         } else {
             printf("Warning: Can not fill color on target image\n");
         }

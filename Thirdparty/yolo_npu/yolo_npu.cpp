@@ -31,8 +31,12 @@ struct YoloNpuHandle {
     bool worker_busy[2];
     bool worker_running[2];
     int worker_buffer_idx[2];
+    uint64_t worker_frame_seq[2];
+    uint64_t next_frame_seq;
+    uint64_t last_delivered_seq;
     yolo_npu_callback_t worker_callbacks[2];
     std::mutex state_mutex;
+    std::mutex callback_mutex;
     std::condition_variable worker_cv[2];
 
     uint8_t* frame_buffers[3];
@@ -47,6 +51,7 @@ struct YoloNpuHandle {
             uint8_t* bufPtr = nullptr;
             int localWidth = 0;
             int localHeight = 0;
+            uint64_t localSeq = 0;
             size_t localBufSize = 0;
             yolo_npu_callback_t callback;
 
@@ -62,6 +67,7 @@ struct YoloNpuHandle {
                 }
                 localWidth = frame_width;
                 localHeight = frame_height;
+                localSeq = worker_frame_seq[id];
                 localBufSize = frame_buffer_size;
                 callback = std::move(worker_callbacks[id]);
             }
@@ -109,7 +115,12 @@ struct YoloNpuHandle {
                                 info.detections[i].cls_id = det->cls_id;
                                 info.detections[i].prob = det->prop;
                             }
-                            callback(info);
+                            // Guarantee strictly monotonic frame order so dual NPU workers never invert Kalman velocity
+                            std::lock_guard<std::mutex> cbLock(callback_mutex);
+                            if (localSeq > last_delivered_seq) {
+                                last_delivered_seq = localSeq;
+                                callback(info);
+                            }
                         }
                     } else {
                         static std::chrono::steady_clock::time_point s_lastDetectErr = std::chrono::steady_clock::time_point::min();
@@ -177,6 +188,10 @@ extern "C" YOLO_NPU_API void* yolo_npu_create(const char* model_path, const char
     h->write_buffer_idx = 2;
     h->worker_buffer_idx[0] = 0;
     h->worker_buffer_idx[1] = 1;
+    h->worker_frame_seq[0] = 0;
+    h->worker_frame_seq[1] = 0;
+    h->next_frame_seq = 0;
+    h->last_delivered_seq = 0;
     for (int i = 0; i < 3; i++) {
         h->frame_buffers[i] = nullptr;
     }
@@ -213,19 +228,19 @@ extern "C" YOLO_NPU_API void yolo_npu_destroy(void* handle) {
         }
     }
 
-    // Release NPU models
-    for (int i = 0; i < 2; i++) {
-        release_yolov8_model(&h->rknn_ctx[i]);
-    }
-    deinit_post_process();
-
-    // Free buffers
+    // Free frame buffers
     for (int i = 0; i < 3; i++) {
         if (h->frame_buffers[i] != nullptr) {
             free(h->frame_buffers[i]);
             h->frame_buffers[i] = nullptr;
         }
     }
+
+    // Release NPU models
+    for (int i = 0; i < 2; i++) {
+        release_yolov8_model(&h->rknn_ctx[i]);
+    }
+    deinit_post_process();
 
     delete h;
 }
@@ -355,16 +370,17 @@ YOLO_NPU_API int yolo_npu_detect_async_checked(void* handle, uint8_t* nv12_data,
         }
     }
 
-    // 2. Copy input frame into exclusively owned write buffer (outside lock)
+    // 2. Copy input frame into exclusively owned SMP cache-coherent write buffer (outside lock)
     std::memcpy(write_buf, nv12_data, needed_size);
 
-    // 3. Swap buffer, mark worker busy, and wake under unified state_mutex
+    // 3. Swap buffer, assign monotonic frame sequence, mark worker busy, and wake under unified state_mutex
     {
         std::lock_guard<std::mutex> lock(h->state_mutex);
         if (!h->worker_running[target_worker] || h->worker_busy[target_worker]) {
             return 0;
         }
         std::swap(h->write_buffer_idx, h->worker_buffer_idx[target_worker]);
+        h->worker_frame_seq[target_worker] = ++h->next_frame_seq;
         h->worker_callbacks[target_worker] = std::move(callback);
         h->worker_busy[target_worker] = true;
     }

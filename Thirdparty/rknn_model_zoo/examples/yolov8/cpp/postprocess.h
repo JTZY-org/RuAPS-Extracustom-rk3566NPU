@@ -11,7 +11,8 @@
 #define OBJ_NUMB_MAX_SIZE 128
 #define OBJ_CLASS_NUM 80
 #define NMS_THRESH 0.45
-#define BOX_THRESH 0.25
+#define BOX_THRESH 0.28
+#define CONTAIN_THRESH 0.75f
 
 // class rknn_app_context_t;
 

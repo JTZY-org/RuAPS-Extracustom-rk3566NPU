@@ -1,31 +1,30 @@
 #include "UserApp.hpp"
-#include <deque>
-#include <vector>
-#include <iostream>
-#include <iomanip>
-#include <fstream>
-#include <unistd.h>
 #include <chrono>
+#include <deque>
+#include <fstream>
+#include <iostream>
+#include <unistd.h>
+#include <vector>
 #include "src/config.hpp"
 #include "src/image/RgaProcessor.hpp"
-#include "src/npu/YoloEngine.hpp"
 #include "src/npu/ProtocolSerializer.hpp"
+#include "src/npu/YoloEngine.hpp"
 #include "src/python/PythonEngine.hpp"
 
 namespace
 {
-    RgaProcessor g_rgaProcessor;
     YoloEngine g_yoloEngine;
+    RgaProcessor g_rgaProcessor;
     PythonEngine g_pythonEngine;
 
     int getFlipAngle()
     {
-        static int cachedAngle = -1; // Initialize to -1 to trigger initial print
+        static int cachedAngle = -1;
         static int frameCounter = 0;
 
         if (frameCounter++ % 30 == 0)
         {
-            int newAngle = 180; // default fallback
+            int newAngle = 0; // Raw camera is upright (0 deg); override via /etc/rknn/flip90|180|270 if needed
             if (access("/etc/rknn/flip90", F_OK) == 0)
             {
                 newAngle = 90;
@@ -44,7 +43,6 @@ namespace
             }
             else
             {
-                bool found = false;
                 for (const std::string &path : {"/etc/rknn/flipxxx", "/etc/rknn/flip"})
                 {
                     if (access(path.c_str(), F_OK) == 0)
@@ -53,31 +51,34 @@ namespace
                         if (ifs.is_open())
                         {
                             int val = -1;
-                            if (ifs >> val)
+                            if (ifs >> val && (val == 90 || val == 180 || val == 270 || val == 0))
                             {
-                                if (val == 90 || val == 180 || val == 270 || val == 0)
-                                {
-                                    newAngle = val;
-                                    found = true;
-                                    break;
-                                }
+                                newAngle = val;
+                                break;
                             }
                         }
                     }
-                }
-                if (!found)
-                {
-                    newAngle = 180; // default fallback
                 }
             }
 
             if (newAngle != cachedAngle)
             {
-                std::cout << "[UserApp] Flip configuration detected/updated: " << newAngle << " degrees" << std::endl;
+                std::cout << "[UserApp] RGA2 rotation configuration updated: " << newAngle << " degrees" << std::endl;
                 cachedAngle = newAngle;
             }
         }
         return cachedAngle;
+    }
+
+    bool isPythonBgrEnabled()
+    {
+        static bool cachedEnabled = false;
+        static int checkCounter = 0;
+        if (checkCounter++ % 30 == 0)
+        {
+            cachedEnabled = (access("/etc/rknn/enable_python_bgr", F_OK) == 0);
+        }
+        return cachedEnabled;
     }
 }
 
@@ -85,8 +86,8 @@ extern "C" void UserAppInit(V4L2Tools::V4l2Info vinfo)
 {
     try
     {
-        g_rgaProcessor.initialize(vinfo.ImgWidth, vinfo.ImgHeight, vinfo.PixFormat);
         g_yoloEngine.initialize();
+        g_rgaProcessor.initialize(vinfo.ImgWidth, vinfo.ImgHeight, vinfo.PixFormat);
         g_pythonEngine.initialize(vinfo);
     }
     catch (const std::exception &e)
@@ -113,27 +114,40 @@ extern "C" void UserAppExChange(UserAppData data)
             }
         }
 
-        // 1. Image Preprocessing (RGA Hardware Rotation)
-        const size_t origFrameSize = data.cameraFrame.size;
-        int currentAngle = getFlipAngle();
+        // 1. Hardware RGA2 preprocessing (<4GB DMA-BUF pipeline; zero NPU software rotation)
+        const size_t rawNv12Size = data.cameraFrame.size;
+        const int rawDmabufFd = data.cameraFrame.dmabufFD;
+        const int rawWidth = data.cameraFrame.width;
+        const int rawHeight = data.cameraFrame.height;
+        const int currentAngle = getFlipAngle();
+        const bool swapWh = (currentAngle == 90 || currentAngle == 270);
+
         uint8_t *rotatedFrame = g_rgaProcessor.rotateFrame(data.cameraFrame, currentAngle);
+        const bool isRgaRotated = (currentAngle == 0) || (rotatedFrame == g_rgaProcessor.getFrameBuffer());
+        const int finalWidth = (isRgaRotated && swapWh) ? rawHeight : rawWidth;
+        const int finalHeight = (isRgaRotated && swapWh) ? rawWidth : rawHeight;
+        const size_t rotatedSize = (rotatedFrame == g_rgaProcessor.getFrameBuffer()) ? g_rgaProcessor.getBufferSize() : rawNv12Size;
 
-        bool isActuallyRotated = (rotatedFrame == g_rgaProcessor.getFrameBuffer() && currentAngle != 0);
-        int finalWidth = (isActuallyRotated && (currentAngle == 90 || currentAngle == 270)) ? g_rgaProcessor.getHeight() : g_rgaProcessor.getWidth();
-        int finalHeight = (isActuallyRotated && (currentAngle == 90 || currentAngle == 270)) ? g_rgaProcessor.getWidth() : g_rgaProcessor.getHeight();
-        size_t rotatedSize = (rotatedFrame == g_rgaProcessor.getFrameBuffer()) ? g_rgaProcessor.getBufferSize() : origFrameSize;
-
-        // Convert rotated NV12 frame to BGR24 using RGA hardware for Python OpenCV
-        if (rotatedFrame != nullptr && g_rgaProcessor.convertToBgr24(rotatedFrame))
+        const int bgrSrcFd = (rotatedFrame == data.cameraFrame.data) ? rawDmabufFd : -1;
+        const bool wantPyBgr = isPythonBgrEnabled();
+        const bool bgrConverted = (isRgaRotated && rotatedFrame != nullptr &&
+                                   g_rgaProcessor.convertToBgr24(rotatedFrame, bgrSrcFd, wantPyBgr));
+        if (wantPyBgr && bgrConverted)
         {
             data.cameraFrame.data = g_rgaProcessor.getBgrBuffer();
             data.cameraFrame.size = g_rgaProcessor.getBgrBufferSize();
             data.cameraFrame.width = finalWidth;
             data.cameraFrame.height = finalHeight;
         }
+        else
+        {
+            data.cameraFrame.data = nullptr;
+            data.cameraFrame.size = 0;
+            data.cameraFrame.width = finalWidth;
+            data.cameraFrame.height = finalHeight;
+        }
 
-        // 2. Flush any completed NPU 0xFE packets FIRST on this host thread (never from NPU worker threads!),
-        //    then run Python (which may push fresh 0xFD packets), then replay pending 0xFD if 0xFE was flushed.
+        // 2. Flush completed NPU 0xFE packets on this host thread first
         size_t flushedFeCount = 0;
         if (data.pushBroadcastData != nullptr)
         {
@@ -147,7 +161,7 @@ extern "C" void UserAppExChange(UserAppData data)
             TrackFeedbackRelay::replayAfterDetections(data.pushBroadcastData);
         }
 
-        // 3. NPU async detect (computes tracks & queues 0xFE in memory; zero cross-thread host callbacks).
+        // 3. Submit upright frame to NPU async pipeline
         if (rotatedFrame != nullptr &&
             finalWidth >= 2 && finalHeight >= 2 &&
             (finalWidth % 2 == 0) && (finalHeight % 2 == 0) &&

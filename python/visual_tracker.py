@@ -108,6 +108,7 @@ class VisualTracker:
         self.range_hold_enabled: bool = False
 
         self.range_hold_ref_px: Optional[float] = None
+        self._pending_range_scale: float = 1.0
         self._last_selection_version: int = -1
 
         self._cmd_x_cm_s: float = 0.0
@@ -230,11 +231,75 @@ class VisualTracker:
 
         self.range_hold_enabled = True
         self.range_hold_ref_px = None
+        self._pending_range_scale = 1.0
         self._cmd_x_cm_s = 0.0
         ready, sign = _range_sign_ready()
         tid = target_perception.g_target_perception.selected_track_id
         msg = f"x_sign={sign:+d}, target_id={tid}" if ready else "TRACK_RANGE_X_SIGN invalid"
         sys.stdout.write(f"\n[Python] Range hold ON ({msg})\n")
+        sys.stdout.flush()
+        return True
+
+    def set_range_ref_px(
+        self,
+        ref_px: float,
+        box_mode_on: bool = False,
+        landing_active: bool = False,
+    ) -> bool:
+        """Enable Range-Hold with an explicit target apparent scale `ref_px` (`0xD4 02 <i16>`)."""
+        if box_mode_on or landing_active:
+            return False
+        clamped = max(60.0, min(950.0, float(ref_px)))
+        if not self.range_hold_enabled:
+            self.range_hold_enabled = True
+            self._cmd_x_cm_s = 0.0
+        self.range_hold_ref_px = clamped
+        self._pending_range_scale = 1.0
+        self._last_selection_version = target_perception.g_target_perception.selection_version
+        sys.stdout.write(f"\n[Python] Range hold target ref_px set -> {clamped:.0f}px\n")
+        sys.stdout.flush()
+        return True
+
+    def adjust_range_ref_pct(
+        self,
+        delta_pct: int,
+        current_side_px: float = 0.0,
+        box_mode_on: bool = False,
+        landing_active: bool = False,
+    ) -> bool:
+        """
+        Step Range-Hold distance closer (`delta_pct > 0`, larger box) or further (`delta_pct < 0`, smaller box)
+        via `0xD4 03 <i16 delta_pct>`.
+        """
+        if box_mode_on or landing_active:
+            return False
+        if not self.range_hold_enabled:
+            self.range_hold_enabled = True
+            self._cmd_x_cm_s = 0.0
+        pct = max(-60.0, min(100.0, float(delta_pct)))
+        mult = 1.0 + (pct / 100.0)
+        cur_sel_ver = target_perception.g_target_perception.selection_version
+        if self._last_selection_version != cur_sel_ver:
+            self._last_selection_version = cur_sel_ver
+            self.range_hold_ref_px = None
+
+        base = self.range_hold_ref_px
+        if base is None or base <= 0.0:
+            if current_side_px > 0.0:
+                base = current_side_px
+            else:
+                self._pending_range_scale = max(0.4, min(2.5, self._pending_range_scale * mult))
+                sys.stdout.write(
+                    f"\n[Python] Range hold pending scale queued ({pct:+.0f}%, mult={self._pending_range_scale:.2f}x)\n"
+                )
+                sys.stdout.flush()
+                return True
+        new_ref = max(60.0, min(950.0, base * mult))
+        self.range_hold_ref_px = new_ref
+        self._pending_range_scale = 1.0
+        sys.stdout.write(
+            f"\n[Python] Range hold ref_px adjusted ({pct:+.0f}%) -> {new_ref:.0f}px (base={base:.0f}px)\n"
+        )
         sys.stdout.flush()
         return True
 
@@ -267,14 +332,19 @@ class VisualTracker:
         if state.selection_version != self._last_selection_version:
             self._last_selection_version = state.selection_version
             self.range_hold_ref_px = None
+            self._pending_range_scale = 1.0
 
         ready, sign = _range_sign_ready()
         used_box = state.visible and state.side_px > 0.0
         side = state.side_px if used_box else 0.0
 
         if used_box and self.range_hold_ref_px is None and not state.border_clipped:
-            self.range_hold_ref_px = side
-            sys.stdout.write(f"\n[Python] Range hold locked ref={side:.0f}px on track_id=#{state.selected_track_id}\n")
+            scaled_ref = max(60.0, min(950.0, side * self._pending_range_scale))
+            self.range_hold_ref_px = scaled_ref
+            self._pending_range_scale = 1.0
+            sys.stdout.write(
+                f"\n[Python] Range hold locked ref={scaled_ref:.0f}px on track_id=#{state.selected_track_id}\n"
+            )
             sys.stdout.flush()
 
         has_ref = self.range_hold_ref_px is not None and self.range_hold_ref_px > 0.0

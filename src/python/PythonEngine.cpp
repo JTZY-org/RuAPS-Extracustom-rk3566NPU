@@ -112,9 +112,9 @@ void PythonEngine::enqueueTxBroadcast(std::vector<uint8_t> packet)
         {
             if (it->size() >= 2 && (*it)[0] == 0xFD && (*it)[1] == sub)
             {
-                if (sub == 0x06)
+                if (sub == 0x06 || sub == 0x07)
                 {
-                    // Urgent target lock status (0xFD 0x06) jumps to front of queue
+                    // Urgent target lock (0xFD 0x06) & nav skill status (0xFD 0x07) jump to front of queue
                     g_txBroadcastQueue.erase(it);
                     g_txBroadcastQueue.push_front(std::move(packet));
                 }
@@ -125,7 +125,7 @@ void PythonEngine::enqueueTxBroadcast(std::vector<uint8_t> packet)
                 return;
             }
         }
-        if (sub == 0x06)
+        if (sub == 0x06 || sub == 0x07)
         {
             if (g_txBroadcastQueue.size() >= MAX_TX_QUEUE_DEPTH)
             {

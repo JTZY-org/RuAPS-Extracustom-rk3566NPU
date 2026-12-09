@@ -3,17 +3,23 @@
 Unified binary protocol definitions, struct formats, and packet packers.
 
 Protocol Architecture Map (MSP CMD 31 custom payload):
-  - Uplink (GCS -> Aircraft, parsed in Python `user_app.py`):
+  - Uplink (GCS / Embodied ER2 Agent -> Aircraft, parsed in Python `user_app.py`):
       0xCB / 0xCC : Arm / Disarm
       0xB0 / 0xB1 : Standalone 50 cm/s speed landing start / cancel
+      0xCF (2B)   : Universal E-Stop / Hover brake (`CF 01` stop all motion & hover, `CF 02` also unlock 0xD6)
       0xD1 (2B)   : Person yaw track ON/OFF (`D1 01` / `D1 00`)
       0xD1 (5B)   : Relative horizontal position target (`<Bhh`, X/Y cm)
       0xD2 (3B)   : Vertical altitude target (`<Bh`, Z cm)
       0xD3 (2B)   : Flight pan follow ON/OFF (`D3 01` / `D3 00`)
-      0xD4 (2B)   : Range-hold / retreat ON/OFF (`D4 01` / `D4 00`)
+      0xD4 (2B/4B): Range-hold ON/OFF (`D4 01`/`00`) or target distance adjust (`D4 02 <ref_px>`, `D4 03 <pct>`)
       0xD5        : Legacy VCM focus command (ignored)
       0xD6 (4B)   : Target `track_id` lock/unlock (`D6 01 <u16 id>` lock, `D6 00 00 00` unlock)
-      0xE0        : Teaching PID Box Mode (`01` enable, `00` disable, `02` manual XY, `03` clear XY)
+      0xD7 (4B/6B): Closed-loop Yaw Turn (`D7 01 <i16 delta_ddeg>` rel ±360°, `D7 02 <i16 heading_ddeg>` abs, `D7 00` stop)
+      0xD8 (11B)  : Watchdog-protected 4D Timed Velocity (`<BhhhhH>`, vx/vy/vz cm/s, yaw_ddps, duration_ms)
+      0xD9 (9B)   : Coordinated 4D Relative Pose Move (`<Bhhhh>`, dx_cm, dy_cm, dz_cm, dyaw_ddeg)
+      0xDA (8B)   : ER2 Spatial Pointing `[0..1000]` Grounding (`<BBhhH>`, mode, x_norm, y_norm, param)
+      0xDB (6B)   : Semantic Gimbal Action (`<BBhh>`, recenter / abs_ddeg / rel_ddeg / raw_pwm, laser_pwm)
+      0xE0        : Teaching PID Box Mode (`01` enable, `00` disable, `02` manual yaw, `03` clear manual)
       0x00 0xFB   : Gimbal servo / laser CONTROLDATA (`<BBHH`)
 
   - Downlink (Aircraft -> GCS):
@@ -24,6 +30,7 @@ Protocol Architecture Map (MSP CMD 31 custom payload):
       0xFD 0x04   : Real-time quadrotor motor PWM telemetry (12B LE for 4 motors, `pack_motor_status`)
       0xFD 0x05   : Teaching PID Box Mode status (18B LE, `pack_box_status`)
       0xFD 0x06   : Target `track_id` lock status (8B LE, `pack_target_lock_status`)
+      0xFD 0x07   : Embodied navigation & skill execution status (12B LE, `pack_nav_status`)
 """
 from __future__ import annotations
 
@@ -38,28 +45,66 @@ from typing import Iterable
 class CmdID(IntEnum):
     ARM = 0xCB
     ARM_ALT = 0xCC
+    HOVER_STOP = 0xCF      # Universal E-Stop / Hover brake (01: stop all & hover, 02: hover + unlock 0xD6)
     LAND = 0xB0
     LAND_ALT = 0xB1
     POS_REL_HORIZ = 0xD1   # len>=5: relative horizontal position (X, Y); len==2: person yaw track switch
     POS_VERT = 0xD2        # Vertical position control (Altitude cm)
     FLIGHT_FOLLOW = 0xD3   # len==2: flight pan follow (01 start, 00 stop), exclusive with yaw track
-    RANGE_HOLD = 0xD4      # len==2: range-hold / retreat (01 on, 00 off), shared fore/aft X control
+    RANGE_HOLD = 0xD4      # len==2: range-hold (01 on, 00 off); len>=4: set/adjust ref scale (02/03)
     VCM_LEGACY = 0xD5      # Legacy VCM command (safely ignored)
     SELECT_TARGET = 0xD6   # Target SORT track_id lock/unlock (01 <u16 track_id>, 00 <0x0000>)
+    YAW_TURN = 0xD7        # Closed-loop heading turn (01 rel ddeg, 02 abs heading ddeg, 00 stop)
+    TIMED_VELOCITY = 0xD8  # Watchdog-protected 4D velocity vector (<BhhhhH>, auto-hover on duration_ms expiry)
+    POSE_REL_4D = 0xD9     # Coordinated 4D relative move (<Bhhhh>: dx_cm, dy_cm, dz_cm, dyaw_ddeg)
+    LOOK_AT_POINT = 0xDA   # ER2 spatial pointing [0..1000] grounding (<BBhhH>: mode, x_norm, y_norm, param)
+    GIMBAL_ACTION = 0xDB   # Semantic gimbal pitch/recenter/step (<BBhh>: mode, pitch_param, laser_pwm)
     FIXED_BOX = 0xE0       # Teaching PID Box Mode: Pure Yaw Track (01 enable, 00 disable, 02 manual yaw, 03 clear manual)
     GIMBAL_CONTROL = 0xFB  # Ground-station servo/laser CONTROLDATA (0x00 0xFB <servo_u16> <laser_u16>)
 
 
 FMT_ARM = "<BB"               # uint8 cmd, uint8 action (1: arm, 0: disarm)
+FMT_HOVER_STOP = "<BB"        # uint8 cmd(0xCF), uint8 action (1: hover, 2: hover + unlock target)
 FMT_LAND = "<BB"              # uint8 cmd, uint8 action (1: start, 0: stop)
 FMT_POS_REL_HORIZ = "<Bhh"    # uint8 cmd(0xD1), int16 x_cm, int16 y_cm
 FMT_POS_VERT = "<Bh"          # uint8 cmd(0xD2), int16 alt_cm
+FMT_RANGE_ADJUST = "<BBh"     # uint8 cmd(0xD4), uint8 subcmd(2:set_px, 3:delta_pct), int16 value
 FMT_SELECT_TARGET = "<BBH"    # uint8 cmd(0xD6), uint8 action(1:lock, 0:unlock), uint16 track_id
 FMT_SELECT_TARGET_3B = "<BH"  # uint8 cmd(0xD6), uint16 track_id (fallback 3-byte variant)
+FMT_YAW_TURN = "<BBh"         # uint8 cmd(0xD7), uint8 mode(0:stop,1:rel,2:abs), int16 angle_ddeg (0.1 deg, +CW)
+FMT_YAW_TURN_RATE = "<BBhH"   # uint8 cmd(0xD7), uint8 mode, int16 angle_ddeg, uint16 max_rate_dps
+FMT_TIMED_VELOCITY = "<BhhhhH"# uint8 cmd(0xD8), int16 vx, int16 vy, int16 vz (cm/s), int16 yaw_ddps, uint16 duration_ms
+FMT_POSE_REL_4D = "<Bhhhh"    # uint8 cmd(0xD9), int16 dx_cm, int16 dy_cm, int16 dz_cm, int16 dyaw_ddeg
+FMT_LOOK_AT_POINT = "<BBhhH"  # uint8 cmd(0xDA), uint8 mode, int16 x_norm(0..1000), int16 y_norm(0..1000), uint16 param
+FMT_GIMBAL_ACTION = "<BBhh"   # uint8 cmd(0xDB), uint8 mode, int16 pitch_param, int16 laser_pwm
 FMT_GIMBAL_CONTROL = "<BBHH"  # uint8 reverse(0x00), uint8 mark(0xFB), uint16 servo_pwm, uint16 laser_pwm
 FMT_BOX_ENABLE_IDLE = "<BBH"  # uint8 cmd(0xE0), uint8 subcmd(0x01), uint16 idle_throttle_us
 FMT_BOX_MANUAL_YAW = "<BBh"   # uint8 cmd(0xE0), uint8 subcmd(0x02), int16 yaw_offset_cdeg (4B v2)
 FMT_BOX_MANUAL_XY = "<BBhh"   # Legacy 6B compat: cmd(0xE0), subcmd(0x02), int16 yaw_offset_cdeg, int16 unused
+
+# Sub-mode enums for embodied control primitives (0xD4 / 0xD7 / 0xDA / 0xDB)
+RANGE_SUBCMD_OFF = 0x00
+RANGE_SUBCMD_ON = 0x01
+RANGE_SUBCMD_SET_REF_PX = 0x02
+RANGE_SUBCMD_ADJUST_PCT = 0x03
+
+YAW_MODE_STOP = 0x00
+YAW_MODE_RELATIVE = 0x01      # angle_ddeg: signed 0.1 deg (+CW right, -CCW left, up to +-360.0 deg)
+YAW_MODE_ABSOLUTE = 0x02      # angle_ddeg: target compass heading in 0.1 deg (CW+, shortest path)
+
+LOOK_MODE_ALIGN_STEP = 0x01       # Bearing turn to center (x_norm, y_norm); param = optional forward_cm
+LOOK_MODE_TRACK_OR_ALIGN = 0x02   # Match on-board 0xFE box -> lock 0xD6 & track (param bitmask); fallback align
+LOOK_MODE_ALIGN_GIMBAL = 0x03     # Center horizontally via Yaw turn AND vertically via Gimbal pitch step
+
+LOOK_TRACK_YAW = 0x01             # param bit0 for LOOK_MODE_TRACK_OR_ALIGN: enable 0xD1 Yaw Track
+LOOK_TRACK_PAN = 0x02             # param bit1 for LOOK_MODE_TRACK_OR_ALIGN: enable 0xD3 Pan Follow
+LOOK_TRACK_RANGE = 0x04           # param bit2 for LOOK_MODE_TRACK_OR_ALIGN: enable 0xD4 Range-Hold
+
+GIMBAL_MODE_RECENTER = 0x00       # Smoothly return servo to 1500 us neutral center
+GIMBAL_MODE_ABS_ANGLE = 0x01      # pitch_param in 0.1 deg (-450..+450)
+GIMBAL_MODE_REL_ANGLE = 0x02      # pitch_param relative delta in 0.1 deg
+GIMBAL_MODE_RAW_PWM = 0x03        # pitch_param raw PWM in us (1000..2000)
+GIMBAL_MODE_REL_PWM = 0x04        # pitch_param relative PWM delta in us
 
 
 # ==============================================================================
@@ -73,6 +118,7 @@ TELEMETRY_SUBTYPE_RANGE_HOLD = 0x03
 TELEMETRY_SUBTYPE_MOTOR_STATUS = 0x04
 TELEMETRY_SUBTYPE_BOX_STATUS = 0x05
 TELEMETRY_SUBTYPE_TARGET_LOCK = 0x06
+TELEMETRY_SUBTYPE_NAV_STATUS = 0x07
 
 # Visual tracking common flags (0xFD 0x01 / 0x02 / 0x03)
 TRACK_FLAG_ON = 0x01          # bit0: tracking mode enabled
@@ -107,6 +153,20 @@ ACTIVE_MODE_YAW_TRACK = 1
 ACTIVE_MODE_PAN_FOLLOW = 2
 ACTIVE_MODE_RANGE_ONLY = 3
 ACTIVE_MODE_BOX = 4
+ACTIVE_MODE_NAV_POS = 5
+ACTIVE_MODE_YAW_TURN = 6
+ACTIVE_MODE_TIMED_VEL = 7
+ACTIVE_MODE_LANDING = 8
+
+# Embodied navigation & skill execution status (0xFD 0x07)
+NAV_STATE_IDLE = 0
+NAV_STATE_RUNNING = 1
+NAV_STATE_ARRIVED = 2
+NAV_STATE_STOPPED = 3
+NAV_STATE_REJECTED = 4
+
+NAV_FLAG_ARMED = 0x10         # bit4: aircraft armed
+NAV_FLAG_LOW_AGL = 0x20       # bit5: < 25 cm sonar AGL ground-proximity guard active
 
 # Downlink struct formats
 FMT_TRACK_FEEDBACK = "<BBBbhbhH"     # 11B: magic, sub(0x01), flags, turn, speed, axis, error_px, width
@@ -114,6 +174,7 @@ FMT_FLIGHT_FEEDBACK = "<BBBbbhhhhHH" # 17B: magic, sub(0x02), flags, pan, vert, 
 FMT_RANGE_FEEDBACK = "<BBBhhHH"      # 11B: magic, sub(0x03), flags, x_cms, size_err, ref_px, cur_px
 FMT_BOX_STATUS = "<BBBBhhhhHhh"      # 18B: magic, sub(0x05), flags, rsv, tgt_r, tgt_p, act_r, act_p, thr, ex, ey
 FMT_TARGET_LOCK_STATUS = "<BBBBHH"   # 8B:  magic, sub(0x06), flags, active_mode, selected_track_id, lost_ms
+FMT_NAV_STATUS = "<BBBBhhhh"         # 12B: magic, sub(0x07), skill_id, state_flags, rem_x, rem_y, rem_z, rem_yaw_ddeg
 
 
 # ==============================================================================
@@ -301,4 +362,30 @@ def pack_target_lock_status(
         int(active_mode) & 0xFF,
         _clamp_u16(selected_track_id),
         _clamp_u16(lost_ms),
+    )
+
+
+def pack_nav_status(
+    skill_id: int,
+    state_flags: int,
+    rem_x: int,
+    rem_y: int,
+    rem_z: int,
+    rem_yaw_ddeg: int,
+) -> bytes:
+    """
+    Pack 0xFD 0x07 embodied navigation & skill execution status frame (12 bytes LE).
+    Layout: uint8 magic(0xFD), uint8 subtype(0x07), uint8 skill_id, uint8 state_flags,
+            int16 rem_x, int16 rem_y, int16 rem_z, int16 rem_yaw_ddeg.
+    """
+    return struct.pack(
+        FMT_NAV_STATUS,
+        TELEMETRY_MAGIC,
+        TELEMETRY_SUBTYPE_NAV_STATUS,
+        int(skill_id) & 0xFF,
+        int(state_flags) & 0xFF,
+        _clamp_i16(rem_x),
+        _clamp_i16(rem_y),
+        _clamp_i16(rem_z),
+        _clamp_i16(rem_yaw_ddeg),
     )

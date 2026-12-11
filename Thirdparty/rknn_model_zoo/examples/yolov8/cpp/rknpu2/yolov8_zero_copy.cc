@@ -17,6 +17,8 @@
 #include <string.h>
 #include <math.h>
 #include <chrono>
+#include <atomic>
+#include <unistd.h>
 #include <algorithm>
 
 #include "yolov8.h"
@@ -265,31 +267,47 @@ int init_yolov8_model(const char *model_path, rknn_app_context_t *app_ctx) {
 }
 
 int NC1HWC2_i8_to_NCHW_i8(const int8_t *src, int8_t *dst, int *dims, int channel, int h, int w, int zp, float scale) {
+    (void)zp;
+    (void)scale;
     int batch  = dims[0];
     int C1     = dims[1];
     int C2     = dims[4];
     int hw_src = dims[2] * dims[3];
     int hw_dst = h * w;
-    
+
     for (int i = 0; i < batch; i++) {
         const int8_t *src_b = src + i * C1 * hw_src * C2;
-        int8_t        *dst_b = dst + i * channel * hw_dst;
-        
+        int8_t       *dst_b = dst + i * channel * hw_dst;
+
         for (int plane = 0; plane < C1; ++plane) {
             const int8_t *src_plane = src_b + plane * hw_src * C2;
             int c_base = plane * C2;
-            
-            for (int offset = 0; offset < C2; ++offset) {
-                int c = c_base + offset;
-                if (c >= channel) {
-                    continue;
+            int c_valid = channel - c_base;
+            if (c_valid <= 0) break;
+            if (c_valid > C2) c_valid = C2;
+
+            // Tiled 16-element transpose: sequential reads from src_plane and 16-byte sequential writes to dst_b
+            constexpr int BLK = 16;
+            int8_t tile[32][BLK];
+            int cur_hw = 0;
+            if (C2 <= 32) {
+                for (; cur_hw + BLK <= hw_dst; cur_hw += BLK) {
+                    const int8_t *sp = src_plane + cur_hw * C2;
+                    for (int k = 0; k < BLK; ++k) {
+                        const int8_t *row = sp + k * C2;
+                        for (int c = 0; c < c_valid; ++c) {
+                            tile[c][k] = row[c];
+                        }
+                    }
+                    for (int c = 0; c < c_valid; ++c) {
+                        memcpy(dst_b + (c_base + c) * hw_dst + cur_hw, tile[c], BLK);
+                    }
                 }
-                
-                const int8_t *src_bc = src_plane + offset;
-                int8_t *dst_bc = dst_b + c * hw_dst;
-                
-                for (int cur_hw = 0; cur_hw < hw_dst; ++cur_hw) {
-                    dst_bc[cur_hw] = src_bc[C2 * cur_hw];
+            }
+            for (; cur_hw < hw_dst; ++cur_hw) {
+                const int8_t *row = src_plane + cur_hw * C2;
+                for (int c = 0; c < c_valid; ++c) {
+                    dst_b[(c_base + c) * hw_dst + cur_hw] = row[c];
                 }
             }
         }
@@ -349,6 +367,9 @@ int release_yolov8_model(rknn_app_context_t *app_ctx) {
 
 int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img, object_detect_result_list *od_results) {
     int ret = 0;
+    using prof_clock = std::chrono::steady_clock;
+    auto prof_t0 = prof_clock::now();
+    prof_clock::time_point prof_t1 = prof_t0, prof_t2 = prof_t0, prof_t3 = prof_t0, prof_t4 = prof_t0;
     letterbox_t letter_box;
     const float nms_threshold = NMS_THRESH;
     const float box_conf_threshold = BOX_THRESH;
@@ -361,103 +382,108 @@ int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img, obj
     memset(od_results, 0x00, sizeof(*od_results));
     memset(&letter_box, 0, sizeof(letterbox_t));
 
-    if (img->format == IMAGE_FORMAT_YUV420SP_NV12 &&
-        app_ctx->input_native_attrs[0].w_stride == static_cast<uint32_t>(app_ctx->model_width)) {
-        ret = nv12LetterboxToRgb888(
-            static_cast<const uint8_t *>(img->virt_addr),
-            img->width,
-            img->height,
-            static_cast<uint8_t *>(app_ctx->input_mems[0]->virt_addr),
-            app_ctx->model_width,
-            app_ctx->model_height,
-            static_cast<uint8_t>(bg_color),
-            &letter_box);
-        if (ret < 0) {
-            return -1;
-        }
-        rknn_mem_sync(app_ctx->rknn_ctx, app_ctx->input_mems[0], RKNN_MEMORY_SYNC_TO_DEVICE);
-    } else {
+    // Pre-process: prefer hardware RGA2 directly into NPU DMA-BUF fd; fallback to CPU letterbox if RGA2 fails
+    {
         image_buffer_t dst_img;
         memset(&dst_img, 0, sizeof(image_buffer_t));
         dst_img.width = app_ctx->model_width;
         dst_img.height = app_ctx->model_height;
         dst_img.format = IMAGE_FORMAT_RGB888;
         dst_img.size = get_image_size(&dst_img);
-        dst_img.fd = -1;
-        dst_img.virt_addr = static_cast<unsigned char *>(malloc(dst_img.size));
-        if (dst_img.virt_addr == NULL) {
-            return -1;
+
+        const bool direct_npu_dma = (app_ctx->input_mems[0]->fd > 0 &&
+                                     app_ctx->input_mems[0]->size >= static_cast<uint32_t>(dst_img.size) &&
+                                     app_ctx->input_native_attrs[0].w_stride == static_cast<uint32_t>(app_ctx->model_width));
+        if (direct_npu_dma) {
+            dst_img.fd = app_ctx->input_mems[0]->fd;
+            dst_img.virt_addr = static_cast<unsigned char *>(app_ctx->input_mems[0]->virt_addr);
+            ret = convert_image_with_letterbox(img, &dst_img, &letter_box, bg_color);
+            if (ret == 0) {
+                rknn_mem_sync(app_ctx->rknn_ctx, app_ctx->input_mems[0], RKNN_MEMORY_SYNC_TO_DEVICE);
+            }
+        } else {
+            ret = -1;
         }
-        ret = convert_image_with_letterbox(img, &dst_img, &letter_box, bg_color);
+
         if (ret < 0) {
-            free(dst_img.virt_addr);
-            return -1;
+            const size_t rgb_bytes = static_cast<size_t>(app_ctx->model_width) * static_cast<size_t>(app_ctx->model_height) * 3;
+            thread_local std::vector<uint8_t> cached_rgb;
+            if (cached_rgb.size() < rgb_bytes) {
+                cached_rgb.resize(rgb_bytes);
+            }
+            if (img->format == IMAGE_FORMAT_YUV420SP_NV12 &&
+                app_ctx->input_native_attrs[0].w_stride == static_cast<uint32_t>(app_ctx->model_width)) {
+                ret = nv12LetterboxToRgb888(
+                    static_cast<const uint8_t *>(img->virt_addr),
+                    img->width,
+                    img->height,
+                    cached_rgb.data(),
+                    app_ctx->model_width,
+                    app_ctx->model_height,
+                    static_cast<uint8_t>(bg_color),
+                    &letter_box);
+                if (ret < 0) return -1;
+                memcpy(app_ctx->input_mems[0]->virt_addr, cached_rgb.data(), rgb_bytes);
+                rknn_mem_sync(app_ctx->rknn_ctx, app_ctx->input_mems[0], RKNN_MEMORY_SYNC_TO_DEVICE);
+            } else {
+                dst_img.fd = -1;
+                dst_img.virt_addr = cached_rgb.data();
+                ret = convert_image_with_letterbox(img, &dst_img, &letter_box, bg_color);
+                if (ret < 0) return -1;
+                memcpy(app_ctx->input_mems[0]->virt_addr, dst_img.virt_addr, dst_img.size);
+                rknn_mem_sync(app_ctx->rknn_ctx, app_ctx->input_mems[0], RKNN_MEMORY_SYNC_TO_DEVICE);
+            }
         }
-        memcpy(app_ctx->input_mems[0]->virt_addr, dst_img.virt_addr, dst_img.size);
-        rknn_mem_sync(app_ctx->rknn_ctx, app_ctx->input_mems[0], RKNN_MEMORY_SYNC_TO_DEVICE);
-        free(dst_img.virt_addr);
     }
 
+    prof_t1 = prof_clock::now();
     // Run
     ret = rknn_run(app_ctx->rknn_ctx, nullptr);
+    prof_t2 = prof_clock::now();
     if (ret < 0) {
         printf("rknn_run fail! ret=%d\n", ret);
         return -1;
     }
 
-    //NC1HWC2 to NCHW
+    // Zero-copy output: block-memcpy native NC1HWC2 NPU buffers into cacheable thread-local memory
+    // (avoids 57ms uncached strided reads in post_process AND eliminates the NC1HWC2->NCHW transpose)
     rknn_output outputs[app_ctx->io_num.n_output];
     memset(outputs, 0, sizeof(outputs));
+    thread_local std::vector<std::vector<int8_t>> tl_out_bufs;
+    if (tl_out_bufs.size() < app_ctx->io_num.n_output) {
+        tl_out_bufs.resize(app_ctx->io_num.n_output);
+    }
     for (uint32_t i = 0; i < app_ctx->io_num.n_output; i++) {
-        int   channel = app_ctx->output_attrs[i].dims[1];
-        int   h       = app_ctx->output_attrs[i].n_dims > 2 ? app_ctx->output_attrs[i].dims[2] : 1;
-        int   w       = app_ctx->output_attrs[i].n_dims > 3 ? app_ctx->output_attrs[i].dims[3] : 1;
-        int   hw      = h * w;
-        int   zp      = app_ctx->output_native_attrs[i].zp;
-        float scale   = app_ctx->output_native_attrs[i].scale;
         if (app_ctx->is_quant) {
             rknn_mem_sync(app_ctx->rknn_ctx, app_ctx->output_mems[i], RKNN_MEMORY_SYNC_FROM_DEVICE);
             outputs[i].size = app_ctx->output_native_attrs[i].n_elems * sizeof(int8_t);
-            outputs[i].buf = (int8_t *)malloc(outputs[i].size);
-            if (outputs[i].buf == NULL) {
-                printf("malloc output buffer %u fail!\n", i);
-                ret = -1;
-                goto out;
+            if (tl_out_bufs[i].size() < outputs[i].size) {
+                tl_out_bufs[i].resize(outputs[i].size);
             }
-            if (app_ctx->output_native_attrs[i].fmt == RKNN_TENSOR_NC1HWC2) {
-                // NPU memory is uncached. Copying it to a cacheable CPU memory first via block memcpy
-                // avoids massive CPU cache-miss stalls when reading strided NC1HWC2 bytes.
-                int8_t *cached_temp = (int8_t *)malloc(outputs[i].size);
-                if (cached_temp == NULL) {
-                    printf("malloc cached_temp %u fail!\n", i);
-                    ret = -1;
-                    goto out;
-                }
-                memcpy(cached_temp, app_ctx->output_mems[i]->virt_addr, outputs[i].size);
-                
-                NC1HWC2_i8_to_NCHW_i8(cached_temp, (int8_t *)outputs[i].buf,
-                                      (int *)app_ctx->output_native_attrs[i].dims, channel, h, w, zp, scale);
-                
-                free(cached_temp);
-            } else {
-                memcpy(outputs[i].buf, app_ctx->output_mems[i]->virt_addr, outputs[i].size);
-            }
+            memcpy(tl_out_bufs[i].data(), app_ctx->output_mems[i]->virt_addr, outputs[i].size);
+            outputs[i].buf = tl_out_bufs[i].data();
         } else {
             printf("Currently zero copy does not support fp16!\n");
             ret = -1;
             goto out;
         }
     }
+    prof_t3 = prof_clock::now();
     // Post Process
     post_process(app_ctx, outputs, &letter_box, box_conf_threshold, nms_threshold, od_results);
-
-out:
-    for (uint32_t i = 0; i < app_ctx->io_num.n_output; i++) {
-        if (outputs[i].buf != NULL) {
-            free(outputs[i].buf);
-            outputs[i].buf = NULL;
+    {
+        prof_t4 = prof_clock::now();
+        static std::atomic<int> s_prof_cnt{0};
+        if ((s_prof_cnt.fetch_add(1) % 100) == 0 && access("/tmp/yolo_prof", F_OK) == 0) {
+            auto ms = [](prof_clock::time_point a, prof_clock::time_point b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            printf("[YoloProf] letterbox+sync=%.2f rknn_run=%.2f layout_cvt=%.2f post=%.2f total=%.2f ms\n",
+                   ms(prof_t0, prof_t1), ms(prof_t1, prof_t2), ms(prof_t2, prof_t3), ms(prof_t3, prof_t4), ms(prof_t0, prof_t4));
+            fflush(stdout);
         }
     }
 
+out:
     return ret;
 }

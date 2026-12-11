@@ -359,6 +359,73 @@ static int process_u8(uint8_t *box_tensor, int32_t box_zp, float box_scale,
     return validCount;
 }
 
+static int process_i8_nc1hwc2(const int8_t *box_tensor, int32_t box_zp, float box_scale, int box_hw_src, int box_c2,
+                              const int8_t *score_tensor, int32_t score_zp, float score_scale, int score_hw_src, int score_c2,
+                              const int8_t *score_sum_tensor, int32_t score_sum_zp, float score_sum_scale, int score_sum_c2,
+                              int grid_h, int grid_w, int stride, int dfl_len,
+                              std::vector<float> &boxes,
+                              std::vector<float> &objProbs,
+                              std::vector<int> &classId,
+                              float threshold)
+{
+    int validCount = 0;
+    int8_t score_thres_i8 = qnt_f32_to_affine(threshold, score_zp, score_scale);
+    int8_t score_sum_thres_i8 = qnt_f32_to_affine(threshold, score_sum_zp, score_sum_scale);
+
+    for (int i = 0; i < grid_h; i++)
+    {
+        for (int j = 0; j < grid_w; j++)
+        {
+            const int hw = i * grid_w + j;
+            if (score_sum_tensor != nullptr)
+            {
+                if (score_sum_tensor[hw * score_sum_c2] < score_sum_thres_i8)
+                {
+                    continue;
+                }
+            }
+
+            int max_class_id = -1;
+            int8_t max_score = -score_zp;
+            for (int c = 0; c < OBJ_CLASS_NUM; c++)
+            {
+                const int8_t sc = score_tensor[(c / score_c2) * score_hw_src * score_c2 + hw * score_c2 + (c % score_c2)];
+                if ((sc > score_thres_i8) && (sc > max_score))
+                {
+                    max_score = sc;
+                    max_class_id = c;
+                }
+            }
+
+            if (max_score > score_thres_i8)
+            {
+                float box[4];
+                float before_dfl[dfl_len * 4];
+                for (int k = 0; k < dfl_len * 4; k++)
+                {
+                    const int8_t bv = box_tensor[(k / box_c2) * box_hw_src * box_c2 + hw * box_c2 + (k % box_c2)];
+                    before_dfl[k] = deqnt_affine_to_f32(bv, box_zp, box_scale);
+                }
+                compute_dfl(before_dfl, dfl_len, box);
+
+                float x1 = (-box[0] + j + 0.5f) * stride;
+                float y1 = (-box[1] + i + 0.5f) * stride;
+                float x2 = (box[2] + j + 0.5f) * stride;
+                float y2 = (box[3] + i + 0.5f) * stride;
+                boxes.push_back(x1);
+                boxes.push_back(y1);
+                boxes.push_back(x2 - x1);
+                boxes.push_back(y2 - y1);
+
+                objProbs.push_back(deqnt_affine_to_f32(max_score, score_zp, score_scale));
+                classId.push_back(max_class_id);
+                validCount++;
+            }
+        }
+    }
+    return validCount;
+}
+
 static int process_i8(int8_t *box_tensor, int32_t box_zp, float box_scale,
                       int8_t *score_tensor, int32_t score_zp, float score_scale,
                       int8_t *score_sum_tensor, int32_t score_sum_zp, float score_sum_scale,
@@ -651,11 +718,34 @@ int post_process(rknn_app_context_t *app_ctx, void *outputs, letterbox_t *letter
                                      grid_h, grid_w, stride, dfl_len,
                                      filterBoxes, objProbs, classId, conf_threshold);
 #else
-            validCount += process_i8((int8_t *)_outputs[box_idx].buf, app_ctx->output_attrs[box_idx].zp, app_ctx->output_attrs[box_idx].scale,
-                                     (int8_t *)_outputs[score_idx].buf, app_ctx->output_attrs[score_idx].zp, app_ctx->output_attrs[score_idx].scale,
-                                     (int8_t *)score_sum, score_sum_zp, score_sum_scale,
-                                     grid_h, grid_w, stride, dfl_len, 
-                                     filterBoxes, objProbs, classId, conf_threshold);
+            if (app_ctx->output_native_attrs != nullptr &&
+                app_ctx->output_native_attrs[box_idx].fmt == RKNN_TENSOR_NC1HWC2 &&
+                app_ctx->output_native_attrs[score_idx].fmt == RKNN_TENSOR_NC1HWC2)
+            {
+                int box_hw_src = app_ctx->output_native_attrs[box_idx].dims[2] * app_ctx->output_native_attrs[box_idx].dims[3];
+                int box_c2 = app_ctx->output_native_attrs[box_idx].dims[4];
+                int score_hw_src = app_ctx->output_native_attrs[score_idx].dims[2] * app_ctx->output_native_attrs[score_idx].dims[3];
+                int score_c2 = app_ctx->output_native_attrs[score_idx].dims[4];
+                int score_sum_c2 = 1;
+                if (output_per_branch == 3 &&
+                    app_ctx->output_native_attrs[i * output_per_branch + 2].fmt == RKNN_TENSOR_NC1HWC2)
+                {
+                    score_sum_c2 = app_ctx->output_native_attrs[i * output_per_branch + 2].dims[4];
+                }
+                validCount += process_i8_nc1hwc2((const int8_t *)_outputs[box_idx].buf, app_ctx->output_attrs[box_idx].zp, app_ctx->output_attrs[box_idx].scale, box_hw_src, box_c2,
+                                                 (const int8_t *)_outputs[score_idx].buf, app_ctx->output_attrs[score_idx].zp, app_ctx->output_attrs[score_idx].scale, score_hw_src, score_c2,
+                                                 (const int8_t *)score_sum, score_sum_zp, score_sum_scale, score_sum_c2,
+                                                 grid_h, grid_w, stride, dfl_len,
+                                                 filterBoxes, objProbs, classId, conf_threshold);
+            }
+            else
+            {
+                validCount += process_i8((int8_t *)_outputs[box_idx].buf, app_ctx->output_attrs[box_idx].zp, app_ctx->output_attrs[box_idx].scale,
+                                         (int8_t *)_outputs[score_idx].buf, app_ctx->output_attrs[score_idx].zp, app_ctx->output_attrs[score_idx].scale,
+                                         (int8_t *)score_sum, score_sum_zp, score_sum_scale,
+                                         grid_h, grid_w, stride, dfl_len,
+                                         filterBoxes, objProbs, classId, conf_threshold);
+            }
 #endif
         }
         else

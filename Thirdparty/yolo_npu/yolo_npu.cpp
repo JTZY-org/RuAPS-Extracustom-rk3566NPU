@@ -3,6 +3,8 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <sys/resource.h>
+#include <pthread.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -46,6 +48,9 @@ struct YoloNpuHandle {
     int write_buffer_idx;
 
     void worker_thread_func(int id) {
+        // Drop CFS priority below host mpp_h264e (nice 0) so NPU/postprocess never starves 90Hz encoding
+        setpriority(PRIO_PROCESS, 0, 10);
+        pthread_setname_np(pthread_self(), id == 0 ? "uapp_yolo0" : "uapp_yolo1");
         while (true) {
             int bufIdx = -1;
             uint8_t* bufPtr = nullptr;

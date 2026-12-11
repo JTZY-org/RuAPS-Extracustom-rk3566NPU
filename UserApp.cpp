@@ -168,8 +168,8 @@ extern "C" void UserAppExChange(UserAppData data)
 
         const int bgrSrcFd = (rotatedFrame == data.cameraFrame.data) ? rawDmabufFd : -1;
         const bool wantPyBgr = isPythonBgrEnabled();
-        const bool bgrConverted = (isRgaRotated && rotatedFrame != nullptr &&
-                                   g_rgaProcessor.convertToBgr24(rotatedFrame, bgrSrcFd, wantPyBgr));
+        const bool bgrConverted = (wantPyBgr && isRgaRotated && rotatedFrame != nullptr &&
+                                   g_rgaProcessor.convertToBgr24(rotatedFrame, bgrSrcFd, true));
         if (wantPyBgr && bgrConverted)
         {
             data.cameraFrame.data = g_rgaProcessor.getBgrBuffer();

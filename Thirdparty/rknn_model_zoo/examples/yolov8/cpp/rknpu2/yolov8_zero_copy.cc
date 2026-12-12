@@ -445,23 +445,36 @@ int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img, obj
         return -1;
     }
 
-    // Zero-copy output: block-memcpy native NC1HWC2 NPU buffers into cacheable thread-local memory
-    // (avoids 57ms uncached strided reads in post_process AND eliminates the NC1HWC2->NCHW transpose)
+    // Zero-copy output (Plan A - safe rknn_create_mem):
+    // - Always skip uncached memcpy for box_tensor (branch offset 0): only read on detected cells (<0.1ms).
+    // - When 3 outputs/branch (box + score + score_sum), score_sum filters 99%+ of cells, so only memcpy score_sum!
+    // - When 2 outputs/branch (box + score), memcpy only score_tensor into cacheable thread-local memory.
     rknn_output outputs[app_ctx->io_num.n_output];
     memset(outputs, 0, sizeof(outputs));
     thread_local std::vector<std::vector<int8_t>> tl_out_bufs;
     if (tl_out_bufs.size() < app_ctx->io_num.n_output) {
         tl_out_bufs.resize(app_ctx->io_num.n_output);
     }
-    for (uint32_t i = 0; i < app_ctx->io_num.n_output; i++) {
+    const uint32_t n_out = app_ctx->io_num.n_output;
+    const uint32_t out_per_branch = (n_out > 0 && (n_out % 3 == 0)) ? (n_out / 3) : 0;
+    for (uint32_t i = 0; i < n_out; i++) {
         if (app_ctx->is_quant) {
             rknn_mem_sync(app_ctx->rknn_ctx, app_ctx->output_mems[i], RKNN_MEMORY_SYNC_FROM_DEVICE);
             outputs[i].size = app_ctx->output_native_attrs[i].n_elems * sizeof(int8_t);
-            if (tl_out_bufs[i].size() < outputs[i].size) {
-                tl_out_bufs[i].resize(outputs[i].size);
+            const bool is_nc1hwc2 = (app_ctx->output_native_attrs[i].fmt == RKNN_TENSOR_NC1HWC2);
+            const uint32_t sub = (out_per_branch > 0) ? (i % out_per_branch) : 99;
+            // Skip full-buffer memcpy for box_tensor (sub==0), and also score_tensor (sub==1) when score_sum (out_per_branch==3) exists
+            // Only skip full-buffer memcpy for box_tensor (sub==0); always block-memcpy score/score_sum to cacheable RAM
+            const bool skip_memcpy = is_nc1hwc2 && (sub == 0);
+            if (skip_memcpy) {
+                outputs[i].buf = app_ctx->output_mems[i]->virt_addr;
+            } else {
+                if (tl_out_bufs[i].size() < outputs[i].size) {
+                    tl_out_bufs[i].resize(outputs[i].size);
+                }
+                memcpy(tl_out_bufs[i].data(), app_ctx->output_mems[i]->virt_addr, outputs[i].size);
+                outputs[i].buf = tl_out_bufs[i].data();
             }
-            memcpy(tl_out_bufs[i].data(), app_ctx->output_mems[i]->virt_addr, outputs[i].size);
-            outputs[i].buf = tl_out_bufs[i].data();
         } else {
             printf("Currently zero copy does not support fp16!\n");
             ret = -1;

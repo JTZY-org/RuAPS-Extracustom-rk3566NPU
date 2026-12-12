@@ -10,8 +10,35 @@
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <linux/dma-buf.h>
+#include <sys/stat.h>
 
 static pthread_mutex_t g_rga_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+typedef struct {
+    int valid;
+    int fd;
+    ino_t ino;
+    void *virt;
+    int dst_w;
+    int dst_h;
+    int dx;
+    int dy;
+    int dw;
+    int dh;
+    char color;
+} rga_border_cache_entry_t;
+
+static rga_border_cache_entry_t g_rga_border_cache[4];
+static unsigned int g_rga_border_cache_next = 0;
+
+static void invalidate_rga_border_cache_locked(int fd) {
+    if (fd <= 0) return;
+    for (int i = 0; i < 4; ++i) {
+        if (g_rga_border_cache[i].valid && g_rga_border_cache[i].fd == fd) {
+            g_rga_border_cache[i].valid = 0;
+        }
+    }
+}
 
 #include "im2d.h"
 #include "drmrga.h"
@@ -477,6 +504,16 @@ static int convert_image_cpu(image_buffer_t *src, image_buffer_t *dst, image_rec
         dst_box_h = dst_box->bottom - dst_box->top + 1;
     }
 
+    int dst_cpu_synced = 0;
+    if (dst->fd > 0) {
+        pthread_mutex_lock(&g_rga_mutex);
+        invalidate_rga_border_cache_locked(dst->fd);
+        pthread_mutex_unlock(&g_rga_mutex);
+        struct dma_buf_sync s_w_start = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE };
+        ioctl(dst->fd, DMA_BUF_IOCTL_SYNC, &s_w_start);
+        dst_cpu_synced = 1;
+    }
+
     // fill pad color
     if (dst_box_w != dst->width || dst_box_h != dst->height) {
         int dst_size = get_image_size(dst);
@@ -509,7 +546,13 @@ static int convert_image_cpu(image_buffer_t *src, image_buffer_t *dst, image_rec
         } else if (dst->format == IMAGE_FORMAT_RGB888) {
             int yuv_size = dst->width * dst->height * 3 / 2;
             unsigned char* yuv_tmp = (unsigned char*)malloc(yuv_size);
-            if (yuv_tmp == NULL) return -1;
+            if (yuv_tmp == NULL) {
+                if (dst_cpu_synced) {
+                    struct dma_buf_sync s_w_end = { DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE };
+                    ioctl(dst->fd, DMA_BUF_IOCTL_SYNC, &s_w_end);
+                }
+                return -1;
+            }
 
             reti = crop_and_scale_image_yuv420sp(src->virt_addr, src->width, src->height,
                 src_box_x, src_box_y, src_box_w, src_box_h,
@@ -528,6 +571,10 @@ static int convert_image_cpu(image_buffer_t *src, image_buffer_t *dst, image_rec
         }
     } else {
         printf("no support format %d\n", src->format);
+    }
+    if (dst_cpu_synced) {
+        struct dma_buf_sync s_w_end = { DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE };
+        ioctl(dst->fd, DMA_BUF_IOCTL_SYNC, &s_w_end);
     }
     if (reti != 0) {
         printf("convert_image_cpu fail %d\n", reti);
@@ -711,23 +758,70 @@ static int convert_image_rga(image_buffer_t* src_img, image_buffer_t* dst_img, i
         if (dst != NULL) {
             size_t dst_size = get_image_size(dst_img);
             if (dst_fd > 0) {
-                struct dma_buf_sync s_w_start = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE };
-                struct dma_buf_sync s_w_end   = { DMA_BUF_SYNC_END   | DMA_BUF_SYNC_WRITE };
-                ioctl(dst_fd, DMA_BUF_IOCTL_SYNC, &s_w_start);
-                memset(dst, color, dst_size);
-                // Critical: flush dirty '114' gray cache lines to DDR BEFORE RGA DMA writes the center image!
-                ioctl(dst_fd, DMA_BUF_IOCTL_SYNC, &s_w_end);
+                struct stat st;
+                int has_stat = (fstat(dst_fd, &st) == 0);
+                int slot = -1;
+                int hit = 0;
+                if (has_stat) {
+                    for (int ci = 0; ci < 4; ++ci) {
+                        if (g_rga_border_cache[ci].valid &&
+                            g_rga_border_cache[ci].fd == dst_fd &&
+                            g_rga_border_cache[ci].ino == st.st_ino) {
+                            slot = ci;
+                            if (g_rga_border_cache[ci].virt == dst &&
+                                g_rga_border_cache[ci].dst_w == dstWidth &&
+                                g_rga_border_cache[ci].dst_h == dstHeight &&
+                                g_rga_border_cache[ci].dx == drect.x &&
+                                g_rga_border_cache[ci].dy == drect.y &&
+                                g_rga_border_cache[ci].dw == drect.width &&
+                                g_rga_border_cache[ci].dh == drect.height &&
+                                g_rga_border_cache[ci].color == color) {
+                                hit = 1;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (!hit) {
+                    struct dma_buf_sync s_w_start = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE };
+                    struct dma_buf_sync s_w_end   = { DMA_BUF_SYNC_END   | DMA_BUF_SYNC_WRITE };
+                    ioctl(dst_fd, DMA_BUF_IOCTL_SYNC, &s_w_start);
+                    memset(dst, color, dst_size);
+                    // Critical: flush dirty '114' gray cache lines to DDR BEFORE RGA DMA writes the center image!
+                    ioctl(dst_fd, DMA_BUF_IOCTL_SYNC, &s_w_end);
+                    if (has_stat) {
+                        if (slot < 0) {
+                            slot = (int)(g_rga_border_cache_next++ & 3U);
+                        }
+                        g_rga_border_cache[slot].valid = 1;
+                        g_rga_border_cache[slot].fd = dst_fd;
+                        g_rga_border_cache[slot].ino = st.st_ino;
+                        g_rga_border_cache[slot].virt = dst;
+                        g_rga_border_cache[slot].dst_w = dstWidth;
+                        g_rga_border_cache[slot].dst_h = dstHeight;
+                        g_rga_border_cache[slot].dx = drect.x;
+                        g_rga_border_cache[slot].dy = drect.y;
+                        g_rga_border_cache[slot].dw = drect.width;
+                        g_rga_border_cache[slot].dh = drect.height;
+                        g_rga_border_cache[slot].color = color;
+                    }
+                }
             } else {
                 memset(dst, color, dst_size);
             }
         } else {
             printf("Warning: Can not fill color on target image\n");
         }
+    } else if (dst_fd > 0) {
+        invalidate_rga_border_cache_locked(dst_fd);
     }
 
     // rga process
     ret_rga = improcess(rga_buf_src, rga_buf_dst, pat, srect, drect, prect, usage);
     if (ret_rga <= 0) {
+        if (dst_fd > 0) {
+            invalidate_rga_border_cache_locked(dst_fd);
+        }
         printf("Error on improcess STATUS=%d\n", ret_rga);
         printf("RGA error message: %s\n", imStrError((IM_STATUS)ret_rga));
         ret = -1;

@@ -706,7 +706,9 @@ static int convert_image_rga(image_buffer_t* src_img, image_buffer_t* dst_img, i
     dst_param.height = dstHeight;
     dst_param.format = dstFmt;
 
-    if (use_handle) {
+    if (src_img->rga_handle != 0) {
+        rga_buf_src = wrapbuffer_handle((rga_buffer_handle_t)src_img->rga_handle, srcWidth, srcHeight, srcFmt, srcWidth, srcHeight);
+    } else if (use_handle) {
         if (src_phy != NULL) {
             rga_handle_src = importbuffer_physicaladdr((uint64_t)src_phy, &in_param);
         } else if (src_fd > 0) {
@@ -730,7 +732,9 @@ static int convert_image_rga(image_buffer_t* src_img, image_buffer_t* dst_img, i
         }
     }
 
-    if (use_handle) {
+    if (dst_img->rga_handle != 0) {
+        rga_buf_dst = wrapbuffer_handle((rga_buffer_handle_t)dst_img->rga_handle, dstWidth, dstHeight, dstFmt, dstWidth, dstHeight);
+    } else if (use_handle) {
         if (dst_phy != NULL) {
             rga_handle_dst = importbuffer_physicaladdr((uint64_t)dst_phy, &dst_param);
         } else if (dst_fd > 0) {

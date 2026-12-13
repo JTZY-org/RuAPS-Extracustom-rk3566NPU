@@ -16,6 +16,7 @@
 #ifndef _RKNN_DEMO_YOLOV8_H_
 #define _RKNN_DEMO_YOLOV8_H_
 
+#include <stddef.h>
 #include "rknn_api.h"
 #include "common.h"
 
@@ -39,7 +40,11 @@ typedef struct {
 #endif
 #if defined(ZERO_COPY)  
     rknn_tensor_mem* input_mems[1];
+    unsigned int input_rga_handle;
     rknn_tensor_mem* output_mems[9];
+    int output_cma_fds[9];
+    void* output_cma_virts[9];
+    size_t output_cma_sizes[9];
     rknn_tensor_attr* input_native_attrs;
     rknn_tensor_attr* output_native_attrs;
 #endif

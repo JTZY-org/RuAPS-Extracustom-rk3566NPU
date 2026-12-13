@@ -26,6 +26,7 @@ typedef struct {
     unsigned char* virt_addr;
     int size;
     int fd;
+    unsigned int rga_handle;
 } image_buffer_t;
 
 /**

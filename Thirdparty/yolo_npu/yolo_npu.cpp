@@ -12,12 +12,18 @@
 #include <string>
 #include <vector>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-heap.h>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
 #include <algorithm>
 
+#include "im2d.hpp"
 #include "yolov8.h"
 #include "postprocess.h"
 #include "yolo_npu.h"
@@ -42,10 +48,107 @@ struct YoloNpuHandle {
     std::condition_variable worker_cv[2];
 
     uint8_t* frame_buffers[3];
+    int frame_fds[3];
+    size_t frame_alloc_sizes[3];
+    rga_buffer_handle_t frame_rga_handles[3];
+    bool frame_is_dmabuf[3];
     size_t frame_buffer_size;
     int frame_width;
     int frame_height;
     int write_buffer_idx;
+
+    static void syncDmaBufWriteStart(int fd) {
+        if (fd >= 0) {
+            struct dma_buf_sync sync = { DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE };
+            ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+        }
+    }
+
+    static void syncDmaBufWriteEnd(int fd) {
+        if (fd >= 0) {
+            struct dma_buf_sync sync = { DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE };
+            ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+        }
+    }
+
+    void freeFrameBuffer(int idx) {
+        if (idx < 0 || idx >= 3) return;
+        if (frame_rga_handles[idx] != 0) {
+            releasebuffer_handle(frame_rga_handles[idx]);
+            frame_rga_handles[idx] = 0;
+        }
+        if (frame_is_dmabuf[idx]) {
+            if (frame_buffers[idx] != nullptr && frame_alloc_sizes[idx] > 0) {
+                munmap(frame_buffers[idx], frame_alloc_sizes[idx]);
+            }
+            if (frame_fds[idx] >= 0) {
+                close(frame_fds[idx]);
+            }
+        } else if (frame_buffers[idx] != nullptr) {
+            free(frame_buffers[idx]);
+        }
+        frame_buffers[idx] = nullptr;
+        frame_fds[idx] = -1;
+        frame_alloc_sizes[idx] = 0;
+        frame_is_dmabuf[idx] = false;
+    }
+
+    bool allocFrameBufferUnder4G(int idx, size_t size) {
+        freeFrameBuffer(idx);
+        const size_t aligned_size = (size + 4095ULL) & ~4095ULL;
+        // Prefer /dev/dma_heap/system (<4GB via kernel __GFP_DMA, CPU-cacheable, RGA2 MMU supports SG pages, zero CMA usage),
+        // then fall back to /dev/dma_heap/default-cma, and finally posix_memalign.
+        const char* heaps[] = {
+            "/dev/dma_heap/system",
+            "/dev/dma_heap/default-cma",
+        };
+        for (const char* heapPath : heaps) {
+            int heapFd = open(heapPath, O_RDWR | O_CLOEXEC);
+            if (heapFd < 0) {
+                continue;
+            }
+            struct dma_heap_allocation_data allocData;
+            std::memset(&allocData, 0, sizeof(allocData));
+            allocData.len = aligned_size;
+            allocData.fd_flags = O_RDWR | O_CLOEXEC;
+            int rc = ioctl(heapFd, DMA_HEAP_IOCTL_ALLOC, &allocData);
+            close(heapFd);
+            if (rc != 0 || allocData.fd < 0) {
+                continue;
+            }
+            int bufFd = static_cast<int>(allocData.fd);
+            void* virt = mmap(nullptr, aligned_size, PROT_READ | PROT_WRITE, MAP_SHARED, bufFd, 0);
+            if (virt == MAP_FAILED || virt == nullptr) {
+                close(bufFd);
+                continue;
+            }
+            // Keep a persistent RGA import handle so the dma-buf attachment remains mapped
+            // and DMA_BUF_IOCTL_SYNC(END|WRITE) reliably triggers dcache_clean_poc() before RGA DMA.
+            rga_buffer_handle_t rgaHandle = importbuffer_fd(bufFd, static_cast<int>(size));
+            if (rgaHandle == 0) {
+                munmap(virt, aligned_size);
+                close(bufFd);
+                continue;
+            }
+            frame_buffers[idx] = static_cast<uint8_t*>(virt);
+            frame_fds[idx] = bufFd;
+            frame_alloc_sizes[idx] = aligned_size;
+            frame_rga_handles[idx] = rgaHandle;
+            frame_is_dmabuf[idx] = true;
+            return true;
+        }
+
+        if (posix_memalign(reinterpret_cast<void**>(&frame_buffers[idx]), 4096, size) == 0 &&
+            frame_buffers[idx] != nullptr) {
+            frame_fds[idx] = -1;
+            frame_alloc_sizes[idx] = size;
+            frame_rga_handles[idx] = 0;
+            frame_is_dmabuf[idx] = false;
+            return true;
+        }
+        frame_buffers[idx] = nullptr;
+        return false;
+    }
 
     void worker_thread_func(int id) {
         // Drop CFS priority below host mpp_h264e (nice 0) so NPU/postprocess never starves 90Hz encoding
@@ -53,6 +156,8 @@ struct YoloNpuHandle {
         pthread_setname_np(pthread_self(), id == 0 ? "uapp_yolo0" : "uapp_yolo1");
         while (true) {
             int bufIdx = -1;
+            int bufFd = -1;
+            rga_buffer_handle_t bufRgaHandle = 0;
             uint8_t* bufPtr = nullptr;
             int localWidth = 0;
             int localHeight = 0;
@@ -69,6 +174,8 @@ struct YoloNpuHandle {
                 bufIdx = worker_buffer_idx[id];
                 if (bufIdx >= 0 && bufIdx < 3) {
                     bufPtr = frame_buffers[bufIdx];
+                    bufFd = frame_fds[bufIdx];
+                    bufRgaHandle = frame_rga_handles[bufIdx];
                 }
                 localWidth = frame_width;
                 localHeight = frame_height;
@@ -95,7 +202,8 @@ struct YoloNpuHandle {
                     img.height_stride = localHeight;
                     img.format = IMAGE_FORMAT_YUV420SP_NV12;
                     img.size = static_cast<int>(localBufSize);
-                    img.fd = -1;
+                    img.fd = bufFd;
+                    img.rga_handle = static_cast<unsigned int>(bufRgaHandle);
                     img.virt_addr = bufPtr;
                     img.width_stride = localWidth;
 
@@ -199,6 +307,10 @@ extern "C" YOLO_NPU_API void* yolo_npu_create(const char* model_path, const char
     h->last_delivered_seq = 0;
     for (int i = 0; i < 3; i++) {
         h->frame_buffers[i] = nullptr;
+        h->frame_fds[i] = -1;
+        h->frame_alloc_sizes[i] = 0;
+        h->frame_rga_handles[i] = 0;
+        h->frame_is_dmabuf[i] = false;
     }
 
     // Start background threads
@@ -235,10 +347,7 @@ extern "C" YOLO_NPU_API void yolo_npu_destroy(void* handle) {
 
     // Free frame buffers
     for (int i = 0; i < 3; i++) {
-        if (h->frame_buffers[i] != nullptr) {
-            free(h->frame_buffers[i]);
-            h->frame_buffers[i] = nullptr;
-        }
+        h->freeFrameBuffer(i);
     }
 
     // Release NPU models
@@ -310,6 +419,7 @@ YOLO_NPU_API int yolo_npu_detect_async_checked(void* handle, uint8_t* nv12_data,
     // 1. Acquire state_mutex to check resolution, reallocate safely, and reserve a worker
     int target_worker = -1;
     uint8_t* write_buf = nullptr;
+    int write_fd = -1;
     {
         std::lock_guard<std::mutex> lock(h->state_mutex);
         if (h->frame_width != width || h->frame_height != height) {
@@ -318,28 +428,24 @@ YOLO_NPU_API int yolo_npu_detect_async_checked(void* handle, uint8_t* nv12_data,
                 return 0;
             }
             for (int i = 0; i < 3; i++) {
-                if (h->frame_buffers[i] != nullptr) {
-                    free(h->frame_buffers[i]);
-                    h->frame_buffers[i] = nullptr;
-                }
+                h->freeFrameBuffer(i);
             }
             h->frame_width = width;
             h->frame_height = height;
             h->frame_buffer_size = needed_size;
 
             bool success = true;
+            int dmabuf_cnt = 0;
             for (int i = 0; i < 3; i++) {
-                if (posix_memalign((void **)&h->frame_buffers[i], 4096, h->frame_buffer_size) != 0) {
-                    h->frame_buffers[i] = nullptr;
+                if (!h->allocFrameBufferUnder4G(i, h->frame_buffer_size)) {
                     success = false;
+                } else if (h->frame_is_dmabuf[i]) {
+                    dmabuf_cnt++;
                 }
             }
             if (!success) {
                 for (int i = 0; i < 3; i++) {
-                    if (h->frame_buffers[i] != nullptr) {
-                        free(h->frame_buffers[i]);
-                        h->frame_buffers[i] = nullptr;
-                    }
+                    h->freeFrameBuffer(i);
                 }
                 h->frame_buffer_size = 0;
                 h->frame_width = 0;
@@ -353,6 +459,8 @@ YOLO_NPU_API int yolo_npu_detect_async_checked(void* handle, uint8_t* nv12_data,
                 }
                 return -1;
             }
+            std::cout << "[yolo_npu] Allocated 3 input frame buffers (" << width << "x" << height
+                      << "): " << dmabuf_cnt << "/3 <4GB DMA-BUF" << std::endl;
             h->write_buffer_idx = 2;
             h->worker_buffer_idx[0] = 0;
             h->worker_buffer_idx[1] = 1;
@@ -370,13 +478,20 @@ YOLO_NPU_API int yolo_npu_detect_async_checked(void* handle, uint8_t* nv12_data,
         }
 
         write_buf = h->frame_buffers[h->write_buffer_idx];
+        write_fd = h->frame_fds[h->write_buffer_idx];
         if (write_buf == nullptr) {
             return -1;
         }
     }
 
-    // 2. Copy input frame into exclusively owned SMP cache-coherent write buffer (outside lock)
-    std::memcpy(write_buf, nv12_data, needed_size);
+    // 2. Copy input frame into exclusively owned <4GB cacheable buffer and clean D-cache for RGA2 DMA (outside lock)
+    if (write_fd >= 0) {
+        YoloNpuHandle::syncDmaBufWriteStart(write_fd);
+        std::memcpy(write_buf, nv12_data, needed_size);
+        YoloNpuHandle::syncDmaBufWriteEnd(write_fd);
+    } else {
+        std::memcpy(write_buf, nv12_data, needed_size);
+    }
 
     // 3. Swap buffer, assign monotonic frame sequence, mark worker busy, and wake under unified state_mutex
     {

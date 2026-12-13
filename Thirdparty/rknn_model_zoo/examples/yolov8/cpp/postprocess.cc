@@ -372,6 +372,10 @@ static int process_i8_nc1hwc2(const int8_t *box_tensor, int32_t box_zp, float bo
     int8_t score_thres_i8 = qnt_f32_to_affine(threshold, score_zp, score_scale);
     int8_t score_sum_thres_i8 = qnt_f32_to_affine(threshold, score_sum_zp, score_sum_scale);
 
+    const int score_plane_stride = score_hw_src * score_c2;
+    const int box_plane_stride = box_hw_src * box_c2;
+    const int box_total_c = dfl_len * 4;
+
     for (int i = 0; i < grid_h; i++)
     {
         for (int j = 0; j < grid_w; j++)
@@ -387,13 +391,19 @@ static int process_i8_nc1hwc2(const int8_t *box_tensor, int32_t box_zp, float bo
 
             int max_class_id = -1;
             int8_t max_score = -score_zp;
-            for (int c = 0; c < OBJ_CLASS_NUM; c++)
+            const int hw_score_off = hw * score_c2;
+            const int8_t *plane_ptr = score_tensor + hw_score_off;
+            for (int c_base = 0; c_base < OBJ_CLASS_NUM; c_base += score_c2, plane_ptr += score_plane_stride)
             {
-                const int8_t sc = score_tensor[(c / score_c2) * score_hw_src * score_c2 + hw * score_c2 + (c % score_c2)];
-                if ((sc > score_thres_i8) && (sc > max_score))
+                const int c_lim = (OBJ_CLASS_NUM - c_base < score_c2) ? (OBJ_CLASS_NUM - c_base) : score_c2;
+                for (int c2 = 0; c2 < c_lim; ++c2)
                 {
-                    max_score = sc;
-                    max_class_id = c;
+                    const int8_t sc = plane_ptr[c2];
+                    if ((sc > score_thres_i8) && (sc > max_score))
+                    {
+                        max_score = sc;
+                        max_class_id = c_base + c2;
+                    }
                 }
             }
 
@@ -401,10 +411,14 @@ static int process_i8_nc1hwc2(const int8_t *box_tensor, int32_t box_zp, float bo
             {
                 float box[4];
                 float before_dfl[dfl_len * 4];
-                for (int k = 0; k < dfl_len * 4; k++)
+                const int8_t *box_plane_ptr = box_tensor + hw * box_c2;
+                for (int k_base = 0; k_base < box_total_c; k_base += box_c2, box_plane_ptr += box_plane_stride)
                 {
-                    const int8_t bv = box_tensor[(k / box_c2) * box_hw_src * box_c2 + hw * box_c2 + (k % box_c2)];
-                    before_dfl[k] = deqnt_affine_to_f32(bv, box_zp, box_scale);
+                    const int k_lim = (box_total_c - k_base < box_c2) ? (box_total_c - k_base) : box_c2;
+                    for (int k2 = 0; k2 < k_lim; ++k2)
+                    {
+                        before_dfl[k_base + k2] = deqnt_affine_to_f32(box_plane_ptr[k2], box_zp, box_scale);
+                    }
                 }
                 compute_dfl(before_dfl, dfl_len, box);
 

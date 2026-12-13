@@ -19,8 +19,14 @@
 #include <chrono>
 #include <atomic>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-heap.h>
 #include <algorithm>
 
+#include "im2d.hpp"
 #include "yolov8.h"
 #include "common.h"
 #include "file_utils.h"
@@ -123,6 +129,53 @@ int nv12LetterboxToRgb888(const uint8_t *src_nv12, int raw_w, int raw_h,
     }
     return 0;
 }
+
+inline void syncDmaBuf(int fd, uint64_t flags) {
+    if (fd >= 0) {
+        struct dma_buf_sync sync = { flags };
+        ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+    }
+}
+
+// Allocate physically contiguous <4GB CPU-cacheable DMA-BUF from /dev/dma_heap/default-cma.
+// NEVER fall back to /dev/dma_heap/system for non-IOMMU RKNPU (scattered SG pages would corrupt memory!).
+bool allocCmaCacheableDmaBuf(size_t req_size, int *out_fd, void **out_virt, size_t *out_aligned_size) {
+    *out_fd = -1;
+    *out_virt = nullptr;
+    *out_aligned_size = 0;
+    if (req_size == 0) {
+        return false;
+    }
+
+    const size_t aligned_size = (req_size + 4095ULL) & ~4095ULL;
+    int heap_fd = open("/dev/dma_heap/default-cma", O_RDWR | O_CLOEXEC);
+    if (heap_fd < 0) {
+        return false;
+    }
+
+    struct dma_heap_allocation_data alloc_data;
+    memset(&alloc_data, 0, sizeof(alloc_data));
+    alloc_data.len = aligned_size;
+    alloc_data.fd_flags = O_RDWR | O_CLOEXEC;
+
+    int rc = ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc_data);
+    close(heap_fd);
+    if (rc != 0 || alloc_data.fd < 0) {
+        return false;
+    }
+
+    int buf_fd = static_cast<int>(alloc_data.fd);
+    void *virt = mmap(nullptr, aligned_size, PROT_READ | PROT_WRITE, MAP_SHARED, buf_fd, 0);
+    if (virt == MAP_FAILED || virt == nullptr) {
+        close(buf_fd);
+        return false;
+    }
+
+    *out_fd = buf_fd;
+    *out_virt = virt;
+    *out_aligned_size = aligned_size;
+    return true;
+}
 } // namespace
 
 int init_yolov8_model(const char *model_path, rknn_app_context_t *app_ctx) {
@@ -175,6 +228,14 @@ int init_yolov8_model(const char *model_path, rknn_app_context_t *app_ctx) {
         printf("input_mems rknn_set_io_mem fail! ret=%d\n", ret);
         return -1;
     }
+    app_ctx->input_rga_handle = 0;
+    if (app_ctx->input_mems[0] != nullptr && app_ctx->input_mems[0]->fd > 0) {
+        rga_buffer_handle_t h = importbuffer_fd(
+            app_ctx->input_mems[0]->fd, static_cast<int>(input_native_attrs[0].size_with_stride));
+        if (h != 0) {
+            app_ctx->input_rga_handle = static_cast<unsigned int>(h);
+        }
+    }
 
     // Get Model Output Info
     rknn_tensor_attr output_native_attrs[io_num.n_output];
@@ -188,15 +249,56 @@ int init_yolov8_model(const char *model_path, rknn_app_context_t *app_ctx) {
         }
     }
 
-    // Set output tensor memory
+    // Set output tensor memory: prefer /dev/dma_heap/default-cma (physically contiguous <4GB + CPU cacheable)
+    // so post_process reads native NC1HWC2 outputs directly without 17-21ms uncached memcpy.
+    for (int i = 0; i < 9; ++i) {
+        app_ctx->output_cma_fds[i] = -1;
+        app_ctx->output_cma_virts[i] = nullptr;
+        app_ctx->output_cma_sizes[i] = 0;
+    }
+    uint32_t cma_out_cnt = 0;
     for (uint32_t i = 0; i < io_num.n_output; ++i) {
-        app_ctx->output_mems[i] = rknn_create_mem(ctx, output_native_attrs[i].size_with_stride);
-        ret = rknn_set_io_mem(ctx, app_ctx->output_mems[i], &output_native_attrs[i]);
-        if (ret < 0) {
-            printf("output_mems rknn_set_io_mem fail! ret=%d\n", ret);
-            return -1;
+        bool bound_cma = false;
+        if (i < 9) {
+            int cma_fd = -1;
+            void *cma_virt = nullptr;
+            size_t cma_size = 0;
+            if (allocCmaCacheableDmaBuf(output_native_attrs[i].size_with_stride, &cma_fd, &cma_virt, &cma_size)) {
+                rknn_tensor_mem *mem = rknn_create_mem_from_fd(
+                    ctx, cma_fd, cma_virt, output_native_attrs[i].size_with_stride, 0);
+                if (mem != nullptr) {
+                    ret = rknn_set_io_mem(ctx, mem, &output_native_attrs[i]);
+                    if (ret >= 0) {
+                        app_ctx->output_mems[i] = mem;
+                        app_ctx->output_cma_fds[i] = cma_fd;
+                        app_ctx->output_cma_virts[i] = cma_virt;
+                        app_ctx->output_cma_sizes[i] = cma_size;
+                        // Flush any initial zero-fill dirty cache lines now that rknpu attachment is mapped
+                        syncDmaBuf(cma_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+                        syncDmaBuf(cma_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+                        bound_cma = true;
+                        cma_out_cnt++;
+                    } else {
+                        rknn_destroy_mem(ctx, mem);
+                    }
+                }
+                if (!bound_cma) {
+                    munmap(cma_virt, cma_size);
+                    close(cma_fd);
+                }
+            }
+        }
+        if (!bound_cma) {
+            app_ctx->output_mems[i] = rknn_create_mem(ctx, output_native_attrs[i].size_with_stride);
+            ret = rknn_set_io_mem(ctx, app_ctx->output_mems[i], &output_native_attrs[i]);
+            if (ret < 0) {
+                printf("output_mems rknn_set_io_mem fail! ret=%d\n", ret);
+                return -1;
+            }
         }
     }
+    printf("[yolov8_zero_copy] output_mems: %u/%u using /dev/dma_heap/default-cma (cacheable <4G)\n",
+           cma_out_cnt, io_num.n_output);
 
     // Set to context
     app_ctx->rknn_ctx = ctx;
@@ -335,6 +437,10 @@ int release_yolov8_model(rknn_app_context_t *app_ctx) {
         app_ctx->output_native_attrs = NULL;
     }
 
+    if (app_ctx->input_rga_handle != 0) {
+        releasebuffer_handle(static_cast<rga_buffer_handle_t>(app_ctx->input_rga_handle));
+        app_ctx->input_rga_handle = 0;
+    }
     for (int i = 0; i < app_ctx->io_num.n_input; i++) {
         if (app_ctx->input_mems[i] != NULL) {
             ret = rknn_destroy_mem(app_ctx->rknn_ctx, app_ctx->input_mems[i]);
@@ -347,9 +453,20 @@ int release_yolov8_model(rknn_app_context_t *app_ctx) {
     for (int i = 0; i < app_ctx->io_num.n_output; i++) {
         if (app_ctx->output_mems[i] != NULL) {
             ret = rknn_destroy_mem(app_ctx->rknn_ctx, app_ctx->output_mems[i]);
+            app_ctx->output_mems[i] = NULL;
             if (ret != RKNN_SUCC) {
                 printf("rknn_destroy_mem fail! ret=%d\n", ret);
-                return -1;
+            }
+        }
+        if (i < 9) {
+            if (app_ctx->output_cma_virts[i] != NULL && app_ctx->output_cma_sizes[i] > 0) {
+                munmap(app_ctx->output_cma_virts[i], app_ctx->output_cma_sizes[i]);
+                app_ctx->output_cma_virts[i] = NULL;
+                app_ctx->output_cma_sizes[i] = 0;
+            }
+            if (app_ctx->output_cma_fds[i] >= 0) {
+                close(app_ctx->output_cma_fds[i]);
+                app_ctx->output_cma_fds[i] = -1;
             }
         }
     }
@@ -396,11 +513,11 @@ int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img, obj
                                      app_ctx->input_native_attrs[0].w_stride == static_cast<uint32_t>(app_ctx->model_width));
         if (direct_npu_dma) {
             dst_img.fd = app_ctx->input_mems[0]->fd;
+            dst_img.rga_handle = app_ctx->input_rga_handle;
             dst_img.virt_addr = static_cast<unsigned char *>(app_ctx->input_mems[0]->virt_addr);
             ret = convert_image_with_letterbox(img, &dst_img, &letter_box, bg_color);
-            if (ret == 0) {
-                rknn_mem_sync(app_ctx->rknn_ctx, app_ctx->input_mems[0], RKNN_MEMORY_SYNC_TO_DEVICE);
-            }
+            // Note: RGA2 hardware writes directly via DMA into uncached input_mems[0]
+            // (and initial 114 border fill already synced in convert_image_rga); no per-frame CPU cache clean needed.
         } else {
             ret = -1;
         }
@@ -445,10 +562,10 @@ int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img, obj
         return -1;
     }
 
-    // Zero-copy output (Plan A - safe rknn_create_mem):
-    // - Always skip uncached memcpy for box_tensor (branch offset 0): only read on detected cells (<0.1ms).
-    // - When 3 outputs/branch (box + score + score_sum), score_sum filters 99%+ of cells, so only memcpy score_sum!
-    // - When 2 outputs/branch (box + score), memcpy only score_tensor into cacheable thread-local memory.
+    // Zero-copy output:
+    // - Cacheable /dev/dma_heap/default-cma buffers: DMA_BUF_SYNC_START|READ invalidates ARM64 D-cache,
+    //   then post_process reads native NC1HWC2 directly with zero memcpy.
+    // - Fallback (rknn_create_mem uncached): skip box_tensor memcpy, block-memcpy score/score_sum into RAM.
     rknn_output outputs[app_ctx->io_num.n_output];
     memset(outputs, 0, sizeof(outputs));
     thread_local std::vector<std::vector<int8_t>> tl_out_bufs;
@@ -459,21 +576,25 @@ int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img, obj
     const uint32_t out_per_branch = (n_out > 0 && (n_out % 3 == 0)) ? (n_out / 3) : 0;
     for (uint32_t i = 0; i < n_out; i++) {
         if (app_ctx->is_quant) {
-            rknn_mem_sync(app_ctx->rknn_ctx, app_ctx->output_mems[i], RKNN_MEMORY_SYNC_FROM_DEVICE);
             outputs[i].size = app_ctx->output_native_attrs[i].n_elems * sizeof(int8_t);
-            const bool is_nc1hwc2 = (app_ctx->output_native_attrs[i].fmt == RKNN_TENSOR_NC1HWC2);
-            const uint32_t sub = (out_per_branch > 0) ? (i % out_per_branch) : 99;
-            // Skip full-buffer memcpy for box_tensor (sub==0), and also score_tensor (sub==1) when score_sum (out_per_branch==3) exists
-            // Only skip full-buffer memcpy for box_tensor (sub==0); always block-memcpy score/score_sum to cacheable RAM
-            const bool skip_memcpy = is_nc1hwc2 && (sub == 0);
-            if (skip_memcpy) {
+            const bool is_cma_cacheable = (i < 9 && app_ctx->output_cma_fds[i] >= 0);
+            if (is_cma_cacheable) {
+                syncDmaBuf(app_ctx->output_cma_fds[i], DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
                 outputs[i].buf = app_ctx->output_mems[i]->virt_addr;
             } else {
-                if (tl_out_bufs[i].size() < outputs[i].size) {
-                    tl_out_bufs[i].resize(outputs[i].size);
+                rknn_mem_sync(app_ctx->rknn_ctx, app_ctx->output_mems[i], RKNN_MEMORY_SYNC_FROM_DEVICE);
+                const bool is_nc1hwc2 = (app_ctx->output_native_attrs[i].fmt == RKNN_TENSOR_NC1HWC2);
+                const uint32_t sub = (out_per_branch > 0) ? (i % out_per_branch) : 99;
+                const bool skip_memcpy = is_nc1hwc2 && (sub == 0);
+                if (skip_memcpy) {
+                    outputs[i].buf = app_ctx->output_mems[i]->virt_addr;
+                } else {
+                    if (tl_out_bufs[i].size() < outputs[i].size) {
+                        tl_out_bufs[i].resize(outputs[i].size);
+                    }
+                    memcpy(tl_out_bufs[i].data(), app_ctx->output_mems[i]->virt_addr, outputs[i].size);
+                    outputs[i].buf = tl_out_bufs[i].data();
                 }
-                memcpy(tl_out_bufs[i].data(), app_ctx->output_mems[i]->virt_addr, outputs[i].size);
-                outputs[i].buf = tl_out_bufs[i].data();
             }
         } else {
             printf("Currently zero copy does not support fp16!\n");
@@ -484,6 +605,11 @@ int inference_yolov8_model(rknn_app_context_t *app_ctx, image_buffer_t *img, obj
     prof_t3 = prof_clock::now();
     // Post Process
     post_process(app_ctx, outputs, &letter_box, box_conf_threshold, nms_threshold, od_results);
+    for (uint32_t i = 0; i < n_out && i < 9; i++) {
+        if (app_ctx->output_cma_fds[i] >= 0) {
+            syncDmaBuf(app_ctx->output_cma_fds[i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+        }
+    }
     {
         prof_t4 = prof_clock::now();
         static std::atomic<int> s_prof_cnt{0};

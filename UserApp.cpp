@@ -97,6 +97,35 @@ namespace
         }
         return cachedEnabled;
     }
+
+    int getNpuMaxFps()
+    {
+        static int cachedMaxFps = -1;
+        static int checkCounter = 0;
+        if (checkCounter++ % 30 == 0)
+        {
+            int newMaxFps = 0; // 0 = unlimited (default)
+            if (access("/etc/rknn/npu_max_fps", F_OK) == 0)
+            {
+                std::ifstream ifs("/etc/rknn/npu_max_fps");
+                int val = 0;
+                if (ifs.is_open() && (ifs >> val) && val > 0)
+                {
+                    if (val > 90)
+                        val = 90;
+                    newMaxFps = val;
+                }
+            }
+            if (newMaxFps != cachedMaxFps)
+            {
+                std::cout << "[UserApp] NPU max FPS limit updated: "
+                          << (newMaxFps > 0 ? std::to_string(newMaxFps) + " FPS" : "unlimited")
+                          << std::endl;
+                cachedMaxFps = newMaxFps;
+            }
+        }
+        return cachedMaxFps > 0 ? cachedMaxFps : 0;
+    }
 }
 
 extern "C" void UserAppInit(V4L2Tools::V4l2Info vinfo)
@@ -195,7 +224,7 @@ extern "C" void UserAppExChange(UserAppData data)
         // 3. Non-blocking bridge to independent 200 Hz Python control thread & 1000 Hz C++ RT smoother
         g_pythonEngine.onHostFrame(data, broadcastPackets, validPushCallback);
 
-        // 3. Submit upright frame to NPU async pipeline
+        // 3. Submit upright frame to NPU async pipeline (optional rate cap via /etc/rknn/npu_max_fps)
         if (rotatedFrame != nullptr &&
             finalWidth >= 2 && finalHeight >= 2 &&
             (finalWidth % 2 == 0) && (finalHeight % 2 == 0) &&
@@ -204,18 +233,34 @@ extern "C" void UserAppExChange(UserAppData data)
             const size_t neededBytes = static_cast<size_t>(finalWidth) * static_cast<size_t>(finalHeight) * 3 / 2;
             if (rotatedSize >= neededBytes)
             {
-                g_yoloEngine.detectAsync(
-                    rotatedFrame, rotatedSize, finalWidth, finalHeight,
-                    [pushCallback = validPushCallback](const yolo_image_info_t &info)
+                const int maxFps = getNpuMaxFps();
+                bool allowSubmit = true;
+                static auto s_lastNpuSubmit = std::chrono::steady_clock::time_point::min();
+                auto now = std::chrono::steady_clock::now();
+                if (maxFps > 0 && s_lastNpuSubmit != std::chrono::steady_clock::time_point::min())
+                {
+                    const auto minIntervalUs = std::chrono::microseconds(1000000 / maxFps);
+                    if (std::chrono::duration_cast<std::chrono::microseconds>(now - s_lastNpuSubmit) < minIntervalUs)
                     {
-                        try
+                        allowSubmit = false;
+                    }
+                }
+                if (allowSubmit &&
+                    g_yoloEngine.detectAsync(
+                        rotatedFrame, rotatedSize, finalWidth, finalHeight,
+                        [pushCallback = validPushCallback](const yolo_image_info_t &info)
                         {
-                            ProtocolSerializer::broadcast(info, pushCallback, g_yoloEngine);
-                        }
-                        catch (...)
-                        {
-                        }
-                    });
+                            try
+                            {
+                                ProtocolSerializer::broadcast(info, pushCallback, g_yoloEngine);
+                            }
+                            catch (...)
+                            {
+                            }
+                        }))
+                {
+                    s_lastNpuSubmit = now;
+                }
             }
         }
     }

@@ -21,9 +21,11 @@ import json
 import math
 import os
 import sys
+import time
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import apm
+from action_supervisor import ActionSupervisor, LOW_AGL_GUARD_CM, SafetyShield, TERMINAL_STATES
 from protocol import (
     ACTIVE_MODE_LANDING,
     ACTIVE_MODE_NAV_POS,
@@ -31,17 +33,16 @@ from protocol import (
     ACTIVE_MODE_TIMED_VEL,
     ACTIVE_MODE_YAW_TURN,
     CmdID,
-    NAV_FLAG_ARMED,
-    NAV_FLAG_LOW_AGL,
+    NAV_FAULT_FAILSAFE_OR_DISARM,
     NAV_STATE_ARRIVED,
     NAV_STATE_IDLE,
     NAV_STATE_REJECTED,
     NAV_STATE_RUNNING,
+    NAV_STATE_SENSOR_DEGRADED,
     NAV_STATE_STOPPED,
     YAW_MODE_ABSOLUTE,
     YAW_MODE_RELATIVE,
     YAW_MODE_STOP,
-    pack_nav_status,
 )
 from target_perception import slew_limit
 
@@ -58,8 +59,8 @@ APS_CONFIG_CANDIDATE_PATHS = (
 MAX_STEP_XY_CM = 500
 MIN_TARGET_ALT_CM = 20
 MAX_TARGET_ALT_CM = 400
-HORIZ_ARRIVAL_RADIUS_CM = 10.0
-VERT_ARRIVAL_TOLERANCE_CM = 5.0
+HORIZ_ARRIVAL_RADIUS_CM = 12.0
+VERT_ARRIVAL_TOLERANCE_CM = 6.0
 HOME_RESET_SETTLE_S = 0.060  # Gate arrival check briefly after reset_home=True so _NAV_Relative_Pos updates
 
 # Closed-Loop Yaw Turn Parameters (+CW right, matching APMControllerSpeed yawdegs > 0)
@@ -69,7 +70,7 @@ YAW_TURN_DEFAULT_MAX_DPS = 45.0
 YAW_TURN_MIN_MAX_DPS = 10.0
 YAW_TURN_HARD_CAP_DPS = 60.0
 YAW_TURN_SLEW_DPS2 = 160.0
-YAW_TURN_TOLERANCE_DEG = 2.0
+YAW_TURN_TOLERANCE_DEG = 3.0
 YAW_TURN_SETTLE_DPS = 8.0
 YAW_TURN_TIMEOUT_S = 20.0
 
@@ -133,9 +134,8 @@ def get_current_nav(telemetry: Optional["TelemetryData"]) -> Tuple[int, int, int
     if telemetry:
         nav_pos = telemetry.get("nav_relative_pos")
         if nav_pos and len(nav_pos) >= 3:
-            cur_x = int(nav_pos[0]) if nav_pos[0] is not None else 0
-            cur_y = int(nav_pos[1]) if nav_pos[1] is not None else 0
-            cur_alt = int(nav_pos[2]) if nav_pos[2] is not None else 0
+            _si = lambda v: int(v) if (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)) else 0
+            cur_x, cur_y, cur_alt = _si(nav_pos[0]), _si(nav_pos[1]), _si(nav_pos[2])
 
     cur_yaw = float(telemetry.get("att_euler_angle_yaw_v") or 0.0) if telemetry else 0.0
     return cur_x, cur_y, cur_alt, cur_yaw
@@ -173,6 +173,8 @@ class FlightController:
 
     def __init__(self) -> None:
         self.max_xy_speed_cm_s: float = load_max_nav_xy_speed_cm_s()
+        self.safety_shield: SafetyShield = SafetyShield(low_agl_cm=LOW_AGL_GUARD_CM)
+        self.supervisor: ActionSupervisor = ActionSupervisor(shield=self.safety_shield)
 
         # Position & altitude loop state (0xD1 5B / 0xD2 3B / 0xD9 Stage 1 / 0xDA Stage 2)
         self.horiz_active: bool = False
@@ -198,6 +200,7 @@ class FlightController:
 
         # Watchdog-protected 4D Timed Velocity state (0xD8)
         self.vel_active: bool = False
+        self.vel_braking: bool = False
         self.vel_deadline_t: float = 0.0
         self._tgt_vx_cms: float = 0.0
         self._tgt_vy_cms: float = 0.0
@@ -211,17 +214,19 @@ class FlightController:
         # Standalone landing state (0xB0 / 0xB1)
         self.landing_active: bool = False
         self.landing_start_time: Optional[float] = None
-
-        # Shared timing & 0xFD 0x07 downlink skill status
         self._last_tick_t: Optional[float] = None
-        self.last_skill_id: int = 0
-        self.skill_state: int = NAV_STATE_IDLE
-        self._rem_x: int = 0
-        self._rem_y: int = 0
-        self._rem_z: int = 0
-        self._rem_yaw_ddeg: int = 0
-        self._urgent_nav_burst: int = 0
-        self._last_nav_pub_t: Optional[float] = None
+
+    @property
+    def last_skill_id(self) -> int:
+        return self.supervisor.last_skill_id
+
+    @property
+    def skill_state(self) -> int:
+        return self.supervisor.skill_state
+
+    @property
+    def action_seq(self) -> int:
+        return self.supervisor.action_seq
 
     @property
     def is_motion_active(self) -> bool:
@@ -247,72 +252,52 @@ class FlightController:
 
     @property
     def has_urgent_nav_status(self) -> bool:
-        return self._urgent_nav_burst > 0
+        return self.supervisor._burst > 0
 
-    def _set_nav_status(
-        self,
-        skill_id: int,
-        state: int,
-        rem_x: int = 0,
-        rem_y: int = 0,
-        rem_z: int = 0,
-        rem_yaw_ddeg: int = 0,
-        urgent: bool = True,
-    ) -> None:
-        self.last_skill_id = int(skill_id) & 0xFF
-        self.skill_state = int(state) & 0x0F
-        self._rem_x = int(rem_x)
-        self._rem_y = int(rem_y)
-        self._rem_z = int(rem_z)
-        self._rem_yaw_ddeg = int(rem_yaw_ddeg)
-        if urgent:
-            self._urgent_nav_burst = 2
+    def is_urgent_nav_due(self, now: float) -> bool:
+        return self.supervisor.is_urgent_due(now)
 
     def _clear_non_landing_states(self) -> None:
-        self.horiz_active = False
-        self.vert_active = False
-        self._pos_home_reset_t = None
-        self._post_pos_dyaw_deg = 0.0
-
-        self.yaw_active = False
-        self.yaw_remaining_deg = 0.0
-        self._yaw_prev_cw_deg = None
-        self.cmd_yaw_rate_dps = 0.0
+        self.horiz_active = self.vert_active = self.yaw_active = self.vel_active = self.vel_braking = False
+        self._pos_home_reset_t = self._yaw_prev_cw_deg = None
+        self._post_pos_dyaw_deg = self.yaw_remaining_deg = self.cmd_yaw_rate_dps = self.vel_deadline_t = 0.0
         self._post_yaw_forward_cm = 0
-
-        self.vel_active = False
-        self.vel_deadline_t = 0.0
-        self._tgt_vx_cms = 0.0
-        self._tgt_vy_cms = 0.0
-        self._tgt_vz_cms = 0.0
-        self._tgt_vyaw_dps = 0.0
-        self.cmd_vx_cms = 0.0
-        self.cmd_vy_cms = 0.0
-        self.cmd_vz_cms = 0.0
-        self.low_agl_guard_active = False
+        self._tgt_vx_cms = self._tgt_vy_cms = self._tgt_vz_cms = self._tgt_vyaw_dps = 0.0
+        self.cmd_vx_cms = self.cmd_vy_cms = self.cmd_vz_cms = 0.0
+        self.low_agl_guard_active = self.safety_shield.low_agl_active = False
 
     def clear_position_targets(self) -> None:
         """Disable active navigation/yaw/velocity skills so visual tracking speed loops are not fought."""
         was_running = self.horiz_active or self.vert_active or self.yaw_active or self.vel_active
         self._clear_non_landing_states()
+        self.supervisor.clear(reset_idle=(was_running and not self.landing_active))
+
+    def on_disarm(self, telemetry: Optional["TelemetryData"] = None, now: Optional[float] = None) -> None:
+        _ = now
+        was_running = self.horiz_active or self.vert_active or self.yaw_active or self.vel_active
+        sid = self.last_skill_id
+        self._clear_non_landing_states()
         if was_running and not self.landing_active:
-            self.skill_state = NAV_STATE_IDLE
+            apm.set_speed(0.0, 0.0, 0.0, 0.0)
+            self.supervisor.finish(sid or int(CmdID.HOVER_STOP), NAV_STATE_SENSOR_DEGRADED, telemetry, NAV_FAULT_FAILSAFE_OR_DISARM)
+        else:
+            self.supervisor.clear(reset_idle=False)
 
     def reset_all(self) -> None:
         """Clear all navigation, yaw, velocity, and landing states (e.g., entering Box Mode or Disarm)."""
         self._clear_non_landing_states()
         self.landing_active = False
         self.landing_start_time = None
-        self.skill_state = NAV_STATE_IDLE
+        self.supervisor.clear(reset_idle=True)
 
     # ------------------------------------------------------------------
     # 1. Universal E-Stop / Hover Brake (0xCF)
     # ------------------------------------------------------------------
-    def hover_stop(self, reason: str = "0xCF") -> None:
+    def hover_stop(self, reason: str = "0xCF", telemetry: Optional["TelemetryData"] = None) -> None:
         """Immediately halt all flight motion/landing and latch zero-speed hover (`YawHold` ON)."""
         self.reset_all()
         apm.set_speed(0.0, 0.0, 0.0, 0.0)
-        self._set_nav_status(int(CmdID.HOVER_STOP), NAV_STATE_STOPPED, urgent=True)
+        self.supervisor.finish(int(CmdID.HOVER_STOP), NAV_STATE_STOPPED, telemetry, increment_seq=True)
         sys.stdout.write(f"\n[Python] HOVER_STOP ({reason}): all motion canceled, speed zeroed\n")
         sys.stdout.flush()
 
@@ -320,30 +305,23 @@ class FlightController:
     # 2. 3D / 4D Closed-Loop Position & Altitude Moves (0xD1 5B, 0xD2, 0xD9)
     # ------------------------------------------------------------------
     def start_horiz(
-        self,
-        target_x: int,
-        target_y: int,
-        telemetry: Optional["TelemetryData"],
-        raw_hex: str = "",
-        now: Optional[float] = None,
-        skill_id: int = int(CmdID.POS_REL_HORIZ),
+        self, target_x: int, target_y: int, telemetry: Optional["TelemetryData"],
+        raw_hex: str = "", now: Optional[float] = None, skill_id: int = int(CmdID.POS_REL_HORIZ), preserve_seq: bool = False,
     ) -> None:
         """Start relative XY move (`0xD1` 5B), latching current altitude and resetting drifted XY home if needed."""
         self._clear_non_landing_states()
-        self.landing_active = False
-        self.landing_start_time = None
+        self.landing_active, self.landing_start_time = False, None
+        cur_t = now if now is not None else time.perf_counter()
 
         cur_x, cur_y, cur_alt, cur_yaw = get_current_nav(telemetry)
         self.target_x = int(_clamp(float(target_x), -MAX_STEP_XY_CM, MAX_STEP_XY_CM))
         self.target_y = int(_clamp(float(target_y), -MAX_STEP_XY_CM, MAX_STEP_XY_CM))
-        self.target_horiz_alt = cur_alt
-        self.horiz_active = True
+        self.target_horiz_alt, self.horiz_active = cur_alt, True
 
-        # If prior speed-mode flight left residual _NAV_Relative_Pos drift, reset local XY origin cleanly
-        if abs(cur_x) > 15 or abs(cur_y) > 15:
+        did_reset = abs(cur_x) > 15 or abs(cur_y) > 15
+        if did_reset:
             apm.set_position(0, 0, self.target_horiz_alt, cur_yaw, True)
-            if now is not None:
-                self._pos_home_reset_t = now
+            self._pos_home_reset_t = cur_t
 
         sys.stdout.write(
             f"\n[Python] Received D1 raw={raw_hex} unpack=({self.target_x},{self.target_y}) cm | "
@@ -352,33 +330,20 @@ class FlightController:
         )
         sys.stdout.flush()
         apm.set_position(self.target_x, self.target_y, self.target_horiz_alt, cur_yaw, False)
-        self._set_nav_status(
-            skill_id,
-            NAV_STATE_RUNNING,
-            rem_x=self.target_x,
-            rem_y=self.target_y,
-            rem_z=0,
-            urgent=True,
-        )
+        self.supervisor.start(skill_id, telemetry, cur_t, (self.target_x, self.target_y, 0, 0), axes=(1, 0, 0), v_max=self.max_xy_speed_cm_s, settle_s=HOME_RESET_SETTLE_S if did_reset else 0.0, increment_seq=not preserve_seq, urgent=not preserve_seq)
 
     def start_vert(
-        self,
-        raw_cmd: int,
-        target_alt: int,
-        telemetry: Optional["TelemetryData"],
-        raw_hex: str = "",
-        raw_bytes: Optional[List[int]] = None,
+        self, raw_cmd: int, target_alt: int, telemetry: Optional["TelemetryData"],
+        raw_hex: str = "", raw_bytes: Optional[List[int]] = None, now: Optional[float] = None,
     ) -> None:
         """Start vertical altitude move (`0xD2` 3B), latching current XY within safe altitude bounds."""
         self._clear_non_landing_states()
-        self.landing_active = False
-        self.landing_start_time = None
+        self.landing_active, self.landing_start_time = False, None
+        cur_t = now if now is not None else time.perf_counter()
 
         cur_x, cur_y, cur_alt, cur_yaw = get_current_nav(telemetry)
         self.target_alt = int(_clamp(float(target_alt), MIN_TARGET_ALT_CM, MAX_TARGET_ALT_CM))
-        self.target_vert_x = cur_x
-        self.target_vert_y = cur_y
-        self.vert_active = True
+        self.target_vert_x, self.target_vert_y, self.vert_active = cur_x, cur_y, True
 
         sys.stdout.write(
             f"\n[Python] Received D2 raw={raw_hex} bytes={raw_bytes if raw_bytes is not None else []} "
@@ -388,511 +353,268 @@ class FlightController:
         )
         sys.stdout.flush()
         apm.set_position(self.target_vert_x, self.target_vert_y, self.target_alt, cur_yaw, False)
-        self._set_nav_status(
-            int(CmdID.POS_VERT),
-            NAV_STATE_RUNNING,
-            rem_z=self.target_alt - cur_alt,
-            urgent=True,
-        )
+        self.supervisor.start(int(CmdID.POS_VERT), telemetry, cur_t, (0, 0, self.target_alt - cur_alt, 0), axes=(0, 1, 0))
 
-    def start_pose_rel(
-        self,
-        dx_cm: int,
-        dy_cm: int,
-        dz_cm: int,
-        dyaw_ddeg: int,
-        telemetry: Optional["TelemetryData"],
-        now: float,
-    ) -> None:
-        """
-        Coordinated 4D Relative Pose Move (`0xD9` 9B: `dx_cm, dy_cm, dz_cm, dyaw_ddeg`).
-        Stage 1: Translate `(dx_cm, dy_cm, cur_alt + dz_cm)` simultaneously in current body frame.
-        Stage 2: Once 3D translation arrives & latches XY home, rotate `dyaw_ddeg` (`0.1 deg`, +CW).
-        """
+    def start_pose_rel(self, dx_cm: int, dy_cm: int, dz_cm: int, dyaw_ddeg: int, telemetry: Optional["TelemetryData"], now: float) -> None:
+        """Coordinated 4D Relative Pose Move (`0xD9` 9B: Stage 1 translate, Stage 2 yaw turn)."""
         self._clear_non_landing_states()
-        self.landing_active = False
-        self.landing_start_time = None
+        self.landing_active, self.landing_start_time = False, None
 
         cur_x, cur_y, cur_alt, cur_yaw = get_current_nav(telemetry)
         clamped_dx = int(_clamp(float(dx_cm), -MAX_STEP_XY_CM, MAX_STEP_XY_CM))
         clamped_dy = int(_clamp(float(dy_cm), -MAX_STEP_XY_CM, MAX_STEP_XY_CM))
-        target_alt = (
-            int(_clamp(float(cur_alt + int(dz_cm)), MIN_TARGET_ALT_CM, MAX_TARGET_ALT_CM))
-            if int(dz_cm) != 0
-            else cur_alt
-        )
+        target_alt = int(_clamp(float(cur_alt + int(dz_cm)), MIN_TARGET_ALT_CM, MAX_TARGET_ALT_CM)) if int(dz_cm) != 0 else cur_alt
         dyaw_deg = _clamp(float(dyaw_ddeg) * 0.1, -MAX_REL_YAW_TURN_DEG, MAX_REL_YAW_TURN_DEG)
-
         has_xy = abs(clamped_dx) > 0 or abs(clamped_dy) > 0
         has_z = abs(target_alt - cur_alt) > int(VERT_ARRIVAL_TOLERANCE_CM)
+        has_post_yaw = abs(dyaw_deg) > YAW_TURN_TOLERANCE_DEG
 
         if not has_xy and not has_z:
-            if abs(dyaw_deg) > YAW_TURN_TOLERANCE_DEG:
-                self.start_yaw_turn(
-                    mode=YAW_MODE_RELATIVE,
-                    angle_ddeg=int(round(dyaw_deg * 10.0)),
-                    telemetry=telemetry,
-                    now=now,
-                    skill_id=int(CmdID.POSE_REL_4D),
-                )
+            if has_post_yaw:
+                self.start_yaw_turn(YAW_MODE_RELATIVE, int(round(dyaw_deg * 10.0)), telemetry, now=now, skill_id=int(CmdID.POSE_REL_4D))
             else:
                 apm.set_speed(0.0, 0.0, 0.0, 0.0)
-                self._set_nav_status(int(CmdID.POSE_REL_4D), NAV_STATE_ARRIVED, urgent=True)
+                self.supervisor.finish(int(CmdID.POSE_REL_4D), NAV_STATE_ARRIVED, telemetry, increment_seq=True)
             return
 
-        self._post_pos_dyaw_deg = dyaw_deg
+        self._post_pos_dyaw_deg = dyaw_deg if has_post_yaw else 0.0
+        did_reset = False
         if has_xy:
-            self.target_x = clamped_dx
-            self.target_y = clamped_dy
-            self.target_horiz_alt = target_alt
-            self.horiz_active = True
-            self.vert_active = has_z
-            self.target_alt = target_alt
+            self.target_x, self.target_y, self.target_horiz_alt, self.horiz_active, self.vert_active, self.target_alt = clamped_dx, clamped_dy, target_alt, True, has_z, target_alt
             if abs(cur_x) > 5 or abs(cur_y) > 5:
                 apm.set_position(0, 0, target_alt, cur_yaw, True)
-                self._pos_home_reset_t = now
+                self._pos_home_reset_t, did_reset = now, True
             apm.set_position(self.target_x, self.target_y, target_alt, cur_yaw, False)
         else:
-            self.target_alt = target_alt
-            self.target_vert_x = cur_x
-            self.target_vert_y = cur_y
-            self.vert_active = True
+            self.target_alt, self.target_vert_x, self.target_vert_y, self.vert_active = target_alt, cur_x, cur_y, True
             apm.set_position(cur_x, cur_y, target_alt, cur_yaw, False)
 
-        sys.stdout.write(
-            f"\n[Python] POSE_REL_4D start: dx={clamped_dx}cm dy={clamped_dy}cm "
-            f"alt={cur_alt}->{target_alt}cm post_dyaw={dyaw_deg:+.1f}deg\n"
-        )
+        sys.stdout.write(f"\n[Python] POSE_REL_4D start: dx={clamped_dx}cm dy={clamped_dy}cm alt={cur_alt}->{target_alt}cm post_dyaw={dyaw_deg:+.1f}deg\n")
         sys.stdout.flush()
-        self._set_nav_status(
-            int(CmdID.POSE_REL_4D),
-            NAV_STATE_RUNNING,
-            rem_x=clamped_dx,
-            rem_y=clamped_dy,
-            rem_z=target_alt - cur_alt,
-            rem_yaw_ddeg=int(round(dyaw_deg * 10.0)),
-            urgent=True,
-        )
+        self.supervisor.start(int(CmdID.POSE_REL_4D), telemetry, now, (clamped_dx, clamped_dy, target_alt - cur_alt, int(round(dyaw_deg * 10.0))), axes=(int(has_xy), int(has_z), 0), v_max=self.max_xy_speed_cm_s if has_xy else None, settle_s=HOME_RESET_SETTLE_S if did_reset else 0.0, is_final=not has_post_yaw)
 
     # ------------------------------------------------------------------
     # 3. Closed-Loop Yaw Turn (0xD7 / 0xD9 Stage 2 / 0xDA Stage 1)
     # ------------------------------------------------------------------
     def start_yaw_turn(
-        self,
-        mode: int,
-        angle_ddeg: int,
-        telemetry: Optional["TelemetryData"],
-        now: float,
-        max_rate_dps: Optional[int] = None,
-        post_forward_cm: int = 0,
-        skill_id: int = int(CmdID.YAW_TURN),
+        self, mode: int, angle_ddeg: int, telemetry: Optional["TelemetryData"], now: float,
+        max_rate_dps: Optional[int] = None, post_forward_cm: int = 0, skill_id: int = int(CmdID.YAW_TURN), preserve_seq: bool = False,
     ) -> None:
-        """
-        Start closed-loop heading turn (`0xD7`):
-          - `YAW_MODE_STOP` (`0x00`): stop yaw rotation immediately and latch current heading.
-          - `YAW_MODE_RELATIVE` (`0x01`): unwrapped relative turn `angle_ddeg * 0.1` deg (+CW, -CCW, +-360 deg).
-          - `YAW_MODE_ABSOLUTE` (`0x02`): shortest-path turn to compass heading `angle_ddeg * 0.1` deg (CW+).
-        """
         if mode == YAW_MODE_STOP:
             self._clear_non_landing_states()
             apm.set_speed(0.0, 0.0, 0.0, 0.0)
-            self._set_nav_status(skill_id, NAV_STATE_STOPPED, urgent=True)
+            self.supervisor.finish(skill_id, NAV_STATE_STOPPED, telemetry, increment_seq=not preserve_seq)
             return
 
         cw_heading = extract_cw_heading_deg(telemetry)
         if cw_heading is None:
-            self._set_nav_status(skill_id, NAV_STATE_REJECTED, urgent=True)
+            self.supervisor.finish(skill_id, NAV_STATE_REJECTED, telemetry, increment_seq=not preserve_seq)
             return
 
         self._clear_non_landing_states()
-        self.landing_active = False
-        self.landing_start_time = None
-
-        if mode == YAW_MODE_ABSOLUTE:
-            target_cw = wrap_deg_180(float(angle_ddeg) * 0.1)
-            rem_deg = wrap_deg_180(target_cw - cw_heading)
-        else:
-            rem_deg = _clamp(float(angle_ddeg) * 0.1, -MAX_REL_YAW_TURN_DEG, MAX_REL_YAW_TURN_DEG)
-
+        self.landing_active, self.landing_start_time = False, None
+        rem_deg = wrap_deg_180(wrap_deg_180(float(angle_ddeg) * 0.1) - cw_heading) if mode == YAW_MODE_ABSOLUTE else _clamp(float(angle_ddeg) * 0.1, -MAX_REL_YAW_TURN_DEG, MAX_REL_YAW_TURN_DEG)
         fwd_cm = int(_clamp(float(post_forward_cm), 0.0, MAX_STEP_XY_CM))
         if abs(rem_deg) <= YAW_TURN_TOLERANCE_DEG:
             apm.set_speed(0.0, 0.0, 0.0, 0.0)
             if fwd_cm > 0:
-                self.start_horiz(fwd_cm, 0, telemetry, raw_hex="chain_fwd", now=now, skill_id=skill_id)
+                self.start_horiz(fwd_cm, 0, telemetry, raw_hex="chain_fwd", now=now, skill_id=skill_id, preserve_seq=preserve_seq)
             else:
-                self._set_nav_status(skill_id, NAV_STATE_ARRIVED, urgent=True)
+                self.supervisor.finish(skill_id, NAV_STATE_ARRIVED, telemetry, increment_seq=not preserve_seq)
             return
 
-        rate_cap = (
-            _clamp(float(max_rate_dps), YAW_TURN_MIN_MAX_DPS, YAW_TURN_HARD_CAP_DPS)
-            if (max_rate_dps is not None and max_rate_dps > 0)
-            else YAW_TURN_DEFAULT_MAX_DPS
-        )
-
-        self.yaw_active = True
-        self.yaw_remaining_deg = rem_deg
-        self._yaw_prev_cw_deg = cw_heading
-        self.cmd_yaw_rate_dps = 0.0
-        self._yaw_max_rate_dps = rate_cap
-        self._yaw_start_t = now
-        self._post_yaw_forward_cm = fwd_cm
-
-        sys.stdout.write(
-            f"\n[Python] YAW_TURN start (mode={mode}, cur_cw={cw_heading:+.1f}deg, "
-            f"rem={rem_deg:+.1f}deg, max_rate={rate_cap:.0f}dps, post_fwd={fwd_cm}cm)\n"
-        )
+        rate_cap = _clamp(float(max_rate_dps), YAW_TURN_MIN_MAX_DPS, YAW_TURN_HARD_CAP_DPS) if (max_rate_dps is not None and max_rate_dps > 0) else YAW_TURN_DEFAULT_MAX_DPS
+        self.yaw_active, self.yaw_remaining_deg, self._yaw_prev_cw_deg, self.cmd_yaw_rate_dps, self._yaw_max_rate_dps, self._yaw_start_t, self._post_yaw_forward_cm = True, rem_deg, cw_heading, 0.0, rate_cap, now, fwd_cm
+        sys.stdout.write(f"\n[Python] YAW_TURN start (mode={mode}, cur_cw={cw_heading:+.1f}deg, rem={rem_deg:+.1f}deg, max_rate={rate_cap:.0f}dps, post_fwd={fwd_cm}cm)\n")
         sys.stdout.flush()
-        self._set_nav_status(
-            skill_id,
-            NAV_STATE_RUNNING,
-            rem_x=fwd_cm,
-            rem_yaw_ddeg=int(round(rem_deg * 10.0)),
-            urgent=True,
-        )
+        self.supervisor.start(skill_id, telemetry, now, (fwd_cm, 0, 0, int(round(rem_deg * 10.0))), axes=(0, 0, 1), v_max=rate_cap, is_final=(fwd_cm <= 0), increment_seq=not preserve_seq, urgent=not preserve_seq)
 
     # ------------------------------------------------------------------
     # 4. Watchdog-Protected 4D Timed Velocity (0xD8)
     # ------------------------------------------------------------------
-    def start_timed_velocity(
-        self,
-        vx_cms: int,
-        vy_cms: int,
-        vz_cms: int,
-        yaw_rate_ddps: int,
-        duration_ms: int,
-        now: float,
-    ) -> None:
-        """
-        Stream body-frame `(vx, vy, vz, yaw_rate)` for at most `duration_ms` (`50..3000 ms`).
-        Auto-brakes to `set_speed(0, 0, 0, 0)` on expiry so network lag/drop can never cause flyaway.
-        """
+    def start_timed_velocity(self, vx_cms: int, vy_cms: int, vz_cms: int, yaw_rate_ddps: int, duration_ms: int, now: float, telemetry: Optional["TelemetryData"] = None) -> None:
         if duration_ms <= 0 or (vx_cms == 0 and vy_cms == 0 and vz_cms == 0 and yaw_rate_ddps == 0):
             self._clear_non_landing_states()
             apm.set_speed(0.0, 0.0, 0.0, 0.0)
-            self._set_nav_status(int(CmdID.TIMED_VELOCITY), NAV_STATE_STOPPED, urgent=True)
+            self.supervisor.finish(int(CmdID.TIMED_VELOCITY), NAV_STATE_STOPPED, telemetry)
             return
 
         was_vel = self.vel_active
-        prev_vx, prev_vy, prev_vz, prev_vyaw = (
-            (self.cmd_vx_cms, self.cmd_vy_cms, self.cmd_vz_cms, self.cmd_yaw_rate_dps)
-            if was_vel
-            else (0.0, 0.0, 0.0, 0.0)
-        )
+        prev = (self.cmd_vx_cms, self.cmd_vy_cms, self.cmd_vz_cms, self.cmd_yaw_rate_dps) if was_vel else (0.0, 0.0, 0.0, 0.0)
         self._clear_non_landing_states()
-        self.landing_active = False
-        self.landing_start_time = None
-
+        self.landing_active, self.landing_start_time = False, None
         xy_cap = self.max_xy_speed_cm_s
-        self.vel_active = True
-        self._tgt_vx_cms = _clamp(float(vx_cms), -xy_cap, xy_cap)
-        self._tgt_vy_cms = _clamp(float(vy_cms), -xy_cap, xy_cap)
-        self._tgt_vz_cms = _clamp(float(vz_cms), -MAX_VZ_SPEED_CM_S, MAX_VZ_SPEED_CM_S)
-        self._tgt_vyaw_dps = _clamp(float(yaw_rate_ddps) * 0.1, -MAX_VEL_YAW_DPS, MAX_VEL_YAW_DPS)
-        self.cmd_vx_cms = prev_vx
-        self.cmd_vy_cms = prev_vy
-        self.cmd_vz_cms = prev_vz
-        self.cmd_yaw_rate_dps = prev_vyaw
-
-        dur_clamped_ms = int(_clamp(float(duration_ms), VEL_MIN_DURATION_MS, VEL_MAX_DURATION_MS))
-        self.vel_deadline_t = now + (dur_clamped_ms / 1000.0)
-
-        self._set_nav_status(
-            int(CmdID.TIMED_VELOCITY),
-            NAV_STATE_RUNNING,
-            rem_x=int(round(self._tgt_vx_cms)),
-            rem_y=int(round(self._tgt_vy_cms)),
-            rem_z=int(round(self._tgt_vz_cms)),
-            rem_yaw_ddeg=dur_clamped_ms // 10,
-            urgent=not was_vel,
-        )
+        self.vel_active, self.vel_braking = True, False
+        self._tgt_vx_cms, self._tgt_vy_cms = _clamp(float(vx_cms), -xy_cap, xy_cap), _clamp(float(vy_cms), -xy_cap, xy_cap)
+        self._tgt_vz_cms, self._tgt_vyaw_dps = _clamp(float(vz_cms), -MAX_VZ_SPEED_CM_S, MAX_VZ_SPEED_CM_S), _clamp(float(yaw_rate_ddps) * 0.1, -MAX_VEL_YAW_DPS, MAX_VEL_YAW_DPS)
+        self.cmd_vx_cms, self.cmd_vy_cms, self.cmd_vz_cms, self.cmd_yaw_rate_dps = prev
+        dur_ms = int(_clamp(float(duration_ms), VEL_MIN_DURATION_MS, VEL_MAX_DURATION_MS))
+        self.vel_deadline_t = now + (dur_ms / 1000.0)
+        self.supervisor.start(int(CmdID.TIMED_VELOCITY), telemetry, now, (int(round(self._tgt_vx_cms)), int(round(self._tgt_vy_cms)), int(round(self._tgt_vz_cms)), dur_ms // 10), increment_seq=not was_vel, urgent=not was_vel)
 
     # ------------------------------------------------------------------
     # 5. Standalone Speed Landing (0xB0 / 0xB1)
     # ------------------------------------------------------------------
-    def start_landing(self, cmd_id: int) -> None:
-        """Begin standalone 50 cm/s descent (`0xB0 01` / `0xB1 01`)."""
+    def start_landing(self, cmd_id: int, telemetry: Optional["TelemetryData"] = None, now: Optional[float] = None) -> None:
         self._clear_non_landing_states()
         if not self.landing_active:
             sys.stdout.write(f"\n[Python] Received {cmd_id:02X} 01: Starting speed landing (50cm/s descent)\n")
             sys.stdout.flush()
-            self.landing_active = True
-            self.landing_start_time = None
-            self._set_nav_status(int(cmd_id), NAV_STATE_RUNNING, rem_z=LANDING_DESCENT_CM_S, urgent=True)
+            self.landing_active, self.landing_start_time = True, None
+            self.supervisor.start(int(cmd_id), telemetry, now if now is not None else time.perf_counter(), (0, 0, LANDING_DESCENT_CM_S, 0))
 
-    def cancel_landing(self, cmd_id: int) -> None:
-        """Cancel standalone speed landing (`0xB0 00` / `0xB1 00`) and brake descent immediately."""
+    def cancel_landing(self, cmd_id: int, telemetry: Optional["TelemetryData"] = None) -> None:
         sys.stdout.write(f"\n[Python] Received {cmd_id:02X} 00: Canceling speed landing\n")
         sys.stdout.flush()
-        was_landing = self.landing_active
-        self.landing_active = False
-        self.landing_start_time = None
+        was_landing, self.landing_active, self.landing_start_time = self.landing_active, False, None
         if was_landing:
             apm.set_speed(0.0, 0.0, 0.0, 0.0)
-            self._set_nav_status(int(cmd_id), NAV_STATE_STOPPED, urgent=True)
+            self.supervisor.finish(int(cmd_id), NAV_STATE_STOPPED, telemetry)
 
     # ------------------------------------------------------------------
     # 6. 200 Hz Closed-Loop Execution Ticks
     # ------------------------------------------------------------------
-    def tick_position(
-        self,
-        telemetry: Optional["TelemetryData"],
-        tracking_active: bool,
-        now: Optional[float] = None,
-    ) -> None:
-        """200 Hz state machine for 3D/4D position moves, closed-loop yaw turns, and timed velocity."""
-        cur_t = now if now is not None else 0.0
+    def tick_position(self, telemetry: Optional["TelemetryData"], tracking_active: bool, now: Optional[float] = None) -> None:
+        cur_t = now if now is not None else time.perf_counter()
         dt = 0.005 if (self._last_tick_t is None or now is None) else _clamp(cur_t - self._last_tick_t, 0.001, 0.25)
         if now is not None:
             self._last_tick_t = cur_t
-
         if tracking_active or not telemetry or self.landing_active:
             return
-
         if self.vel_active:
             self._tick_timed_velocity(telemetry, cur_t, dt)
             return
-
         if self.yaw_active:
             self._tick_yaw_turn(telemetry, cur_t, dt)
             return
 
         cur_x, cur_y, cur_alt, cur_yaw = get_current_nav(telemetry)
-        in_settle = (
-            self._pos_home_reset_t is not None
-            and now is not None
-            and (cur_t - self._pos_home_reset_t) < HOME_RESET_SETTLE_S
-        )
-
+        raw_pos = telemetry.get("nav_relative_pos")
+        raw_valid = isinstance(raw_pos, (list, tuple)) and len(raw_pos) >= 3 and all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in raw_pos[:3])
         if self.horiz_active:
-            rem_dx = self.target_x - cur_x
-            rem_dy = self.target_y - cur_y
-            dist = math.hypot(rem_dx, rem_dy)
+            rem_dx, rem_dy = (float(self.target_x - raw_pos[0]), float(self.target_y - raw_pos[1])) if raw_valid else (math.nan, math.nan)
             hold_alt = self.target_horiz_alt if self.target_horiz_alt is not None else cur_alt
-            rem_dz = hold_alt - cur_alt
-            alt_ok = (not self.vert_active) or (abs(rem_dz) <= VERT_ARRIVAL_TOLERANCE_CM)
-
-            self._rem_x = int(round(rem_dx))
-            self._rem_y = int(round(rem_dy))
-            self._rem_z = int(round(rem_dz))
-
-            if (not in_settle) and dist <= HORIZ_ARRIVAL_RADIUS_CM and alt_ok:
-                sys.stdout.write(
-                    f"\n[Python] Destination reached (dist={dist:.1f}cm <= 10cm, alt={cur_alt}cm). Resetting home origin.\n"
-                )
+            rem_dz = float(hold_alt - raw_pos[2]) if raw_valid else math.nan
+            state, done = self.supervisor.step(telemetry, cur_t, dt, rem_dx, rem_dy, rem_dz, self._post_pos_dyaw_deg)
+            if done and state in (NAV_STATE_RUNNING, NAV_STATE_ARRIVED):
+                sys.stdout.write(f"\n[Python] Destination reached (dist={math.hypot(rem_dx, rem_dy):.1f}cm, alt={cur_alt}cm, dwell={self.supervisor.dwell_ms}ms). Resetting home origin.\n")
                 sys.stdout.flush()
                 apm.set_position(0, 0, hold_alt, cur_yaw, True)
-                self.horiz_active = False
-                self.vert_active = False
+                self.horiz_active = self.vert_active = False
                 self._pos_home_reset_t = None
                 apm.set_position(0, 0, hold_alt, cur_yaw, False)
-
-                post_dyaw = self._post_pos_dyaw_deg
-                self._post_pos_dyaw_deg = 0.0
-                if abs(post_dyaw) > YAW_TURN_TOLERANCE_DEG:
-                    self.start_yaw_turn(
-                        mode=YAW_MODE_RELATIVE,
-                        angle_ddeg=int(round(post_dyaw * 10.0)),
-                        telemetry=telemetry,
-                        now=cur_t,
-                        skill_id=self.last_skill_id or int(CmdID.POSE_REL_4D),
-                    )
-                else:
-                    self._set_nav_status(
-                        self.last_skill_id or int(CmdID.POS_REL_HORIZ),
-                        NAV_STATE_ARRIVED,
-                        urgent=True,
-                    )
+                post_dyaw, self._post_pos_dyaw_deg = self._post_pos_dyaw_deg, 0.0
+                if state == NAV_STATE_RUNNING and abs(post_dyaw) > YAW_TURN_TOLERANCE_DEG:
+                    self.start_yaw_turn(YAW_MODE_RELATIVE, int(round(post_dyaw * 10.0)), telemetry, cur_t, skill_id=self.last_skill_id or int(CmdID.POSE_REL_4D), preserve_seq=True)
+            elif done:
+                self.horiz_active = self.vert_active = False
+                self._pos_home_reset_t, self._post_pos_dyaw_deg = None, 0.0
+                apm.set_speed(0.0, 0.0, 0.0, 0.0)
+                sys.stdout.write(f"\n[Python] Position move terminated: state={state} faults=0x{self.supervisor.fault_flags:02X} rem=({rem_dx:.1f},{rem_dy:.1f},{rem_dz:.1f})cm\n")
+                sys.stdout.flush()
             else:
                 apm.set_position(self.target_x, self.target_y, hold_alt, cur_yaw, False)
 
         elif self.vert_active and self.target_alt is not None:
-            apm.set_position(self.target_vert_x, self.target_vert_y, self.target_alt, cur_yaw, False)
-            rem_dz = self.target_alt - cur_alt
-            self._rem_z = int(round(rem_dz))
-            if abs(rem_dz) <= VERT_ARRIVAL_TOLERANCE_CM:
-                sys.stdout.write(
-                    f"\n[Python] Vertical altitude reached: cur={cur_alt}cm target={self.target_alt}cm "
-                    f"hold_xy=({self.target_vert_x},{self.target_vert_y})\n"
-                )
+            rem_dz = float(self.target_alt - raw_pos[2]) if raw_valid else math.nan
+            state, done = self.supervisor.step(telemetry, cur_t, dt, 0.0, 0.0, rem_dz, self._post_pos_dyaw_deg)
+            if done and state in (NAV_STATE_RUNNING, NAV_STATE_ARRIVED):
+                sys.stdout.write(f"\n[Python] Vertical altitude reached: cur={cur_alt}cm target={self.target_alt}cm dwell={self.supervisor.dwell_ms}ms\n")
                 sys.stdout.flush()
                 self.vert_active = False
-                post_dyaw = self._post_pos_dyaw_deg
-                self._post_pos_dyaw_deg = 0.0
-                if abs(post_dyaw) > YAW_TURN_TOLERANCE_DEG:
-                    self.start_yaw_turn(
-                        mode=YAW_MODE_RELATIVE,
-                        angle_ddeg=int(round(post_dyaw * 10.0)),
-                        telemetry=telemetry,
-                        now=cur_t,
-                        skill_id=self.last_skill_id or int(CmdID.POSE_REL_4D),
-                    )
-                else:
-                    self._set_nav_status(
-                        self.last_skill_id or int(CmdID.POS_VERT),
-                        NAV_STATE_ARRIVED,
-                        urgent=True,
-                    )
+                post_dyaw, self._post_pos_dyaw_deg = self._post_pos_dyaw_deg, 0.0
+                if state == NAV_STATE_RUNNING and abs(post_dyaw) > YAW_TURN_TOLERANCE_DEG:
+                    self.start_yaw_turn(YAW_MODE_RELATIVE, int(round(post_dyaw * 10.0)), telemetry, cur_t, skill_id=self.last_skill_id or int(CmdID.POSE_REL_4D), preserve_seq=True)
+            elif done:
+                self.vert_active, self._post_pos_dyaw_deg = False, 0.0
+                apm.set_speed(0.0, 0.0, 0.0, 0.0)
+            else:
+                apm.set_position(self.target_vert_x, self.target_vert_y, self.target_alt, cur_yaw, False)
 
     def _tick_yaw_turn(self, telemetry: "TelemetryData", now: float, dt: float) -> None:
         cw_heading = extract_cw_heading_deg(telemetry)
-        if cw_heading is None or (now > 0.0 and (now - self._yaw_start_t) > YAW_TURN_TIMEOUT_S):
-            self.yaw_active = False
-            self.cmd_yaw_rate_dps = 0.0
-            self._post_yaw_forward_cm = 0
+        if cw_heading is None:
+            sid = self.last_skill_id or int(CmdID.YAW_TURN)
+            self._clear_non_landing_states()
             apm.set_speed(0.0, 0.0, 0.0, 0.0)
-            self._set_nav_status(self.last_skill_id or int(CmdID.YAW_TURN), NAV_STATE_STOPPED, urgent=True)
+            self.supervisor.finish(sid, NAV_STATE_SENSOR_DEGRADED, telemetry)
             return
-
         if self._yaw_prev_cw_deg is not None:
-            step_turned = wrap_deg_180(cw_heading - self._yaw_prev_cw_deg)
-            self.yaw_remaining_deg -= step_turned
+            self.yaw_remaining_deg -= wrap_deg_180(cw_heading - self._yaw_prev_cw_deg)
         self._yaw_prev_cw_deg = cw_heading
-        self._rem_yaw_ddeg = int(round(self.yaw_remaining_deg * 10.0))
 
-        if abs(self.yaw_remaining_deg) <= YAW_TURN_TOLERANCE_DEG and abs(self.cmd_yaw_rate_dps) <= YAW_TURN_SETTLE_DPS:
-            fwd_cm = self._post_yaw_forward_cm
-            skill_done = self.last_skill_id or int(CmdID.YAW_TURN)
-            self.yaw_active = False
-            self.yaw_remaining_deg = 0.0
-            self.cmd_yaw_rate_dps = 0.0
-            self._post_yaw_forward_cm = 0
+        state, done = self.supervisor.step(telemetry, now, dt, float(self._post_yaw_forward_cm), 0.0, 0.0, self.yaw_remaining_deg)
+        if done:
+            fwd_cm, sid = self._post_yaw_forward_cm, self.last_skill_id or int(CmdID.YAW_TURN)
+            self.yaw_active, self.yaw_remaining_deg, self.cmd_yaw_rate_dps, self._post_yaw_forward_cm = False, 0.0, 0.0, 0
             apm.set_speed(0.0, 0.0, 0.0, 0.0)
-            sys.stdout.write(f"\n[Python] YAW_TURN reached target heading (cw={cw_heading:+.1f}deg)\n")
-            sys.stdout.flush()
-            if fwd_cm > 0:
-                self.start_horiz(fwd_cm, 0, telemetry, raw_hex="chain_fwd", now=now, skill_id=skill_done)
+            if state in (NAV_STATE_RUNNING, NAV_STATE_ARRIVED):
+                sys.stdout.write(f"\n[Python] YAW_TURN reached target heading (cw={cw_heading:+.1f}deg, dwell={self.supervisor.dwell_ms}ms)\n")
+                sys.stdout.flush()
+                if state == NAV_STATE_RUNNING and fwd_cm > 0:
+                    self.start_horiz(fwd_cm, 0, telemetry, raw_hex="chain_fwd", now=now, skill_id=sid, preserve_seq=True)
             else:
-                self._set_nav_status(skill_done, NAV_STATE_ARRIVED, urgent=True)
+                sys.stdout.write(f"\n[Python] YAW_TURN terminated: state={state} faults=0x{self.supervisor.fault_flags:02X}\n")
+                sys.stdout.flush()
             return
 
-        desired_rate = _clamp(
-            self.yaw_remaining_deg * YAW_TURN_KP_DPS_PER_DEG,
-            -self._yaw_max_rate_dps,
-            self._yaw_max_rate_dps,
-        )
-        self.cmd_yaw_rate_dps = slew_limit(self.cmd_yaw_rate_dps, desired_rate, YAW_TURN_SLEW_DPS2, dt)
+        desired_rate = 0.0 if abs(self.yaw_remaining_deg) <= 1.0 else _clamp(self.yaw_remaining_deg * YAW_TURN_KP_DPS_PER_DEG, -self._yaw_max_rate_dps, self._yaw_max_rate_dps)
+        _, _, _, safe_rate, _ = self.safety_shield.filter_speed(0.0, 0.0, 0.0, desired_rate, telemetry, self.max_xy_speed_cm_s, MAX_VZ_SPEED_CM_S, self._yaw_max_rate_dps)
+        self.cmd_yaw_rate_dps = slew_limit(self.cmd_yaw_rate_dps, safe_rate, YAW_TURN_SLEW_DPS2, dt)
         apm.set_speed(0.0, 0.0, 0.0, float(self.cmd_yaw_rate_dps))
 
     def _tick_timed_velocity(self, telemetry: "TelemetryData", now: float, dt: float) -> None:
         if now >= self.vel_deadline_t:
-            self.vel_active = False
-            self.cmd_vx_cms = 0.0
-            self.cmd_vy_cms = 0.0
-            self.cmd_vz_cms = 0.0
-            self.cmd_yaw_rate_dps = 0.0
-            self.low_agl_guard_active = False
+            self.vel_braking, self.low_agl_guard_active = True, False
+            self.cmd_vx_cms = self.cmd_vy_cms = self.cmd_vz_cms = self.cmd_yaw_rate_dps = 0.0
             apm.set_speed(0.0, 0.0, 0.0, 0.0)
-            self._set_nav_status(int(CmdID.TIMED_VELOCITY), NAV_STATE_ARRIVED, urgent=True)
+            _, done = self.supervisor.step(telemetry, now, dt, vel_braking=True)
+            if done:
+                self.vel_active = self.vel_braking = False
             return
 
-        tgt_vx = self._tgt_vx_cms
-        tgt_vy = self._tgt_vy_cms
-        tgt_vz = self._tgt_vz_cms
-        tgt_vyaw = self._tgt_vyaw_dps
-
-        # Low-AGL (< 25 cm sonar) ground-proximity safety inhibit: block XY drift & downward descent
-        sonar = telemetry.get("rangefinder_agl_alt_cm")
-        low_agl = False
-        if sonar is not None:
-            try:
-                sval = float(sonar)
-                if math.isfinite(sval) and 0.0 < sval < LOW_AGL_GUARD_CM:
-                    low_agl = True
-            except (TypeError, ValueError):
-                pass
+        tgt_vx, tgt_vy, tgt_vz, tgt_vyaw, low_agl = self.safety_shield.filter_speed(self._tgt_vx_cms, self._tgt_vy_cms, self._tgt_vz_cms, self._tgt_vyaw_dps, telemetry, self.max_xy_speed_cm_s, MAX_VZ_SPEED_CM_S, MAX_VEL_YAW_DPS)
         self.low_agl_guard_active = low_agl
-        if low_agl:
-            tgt_vx = 0.0
-            tgt_vy = 0.0
-            tgt_vz = min(0.0, tgt_vz)
-
         self.cmd_vx_cms = slew_limit(self.cmd_vx_cms, tgt_vx, VEL_SLEW_XY_CM_S2, dt)
         self.cmd_vy_cms = slew_limit(self.cmd_vy_cms, tgt_vy, VEL_SLEW_XY_CM_S2, dt)
         self.cmd_vz_cms = slew_limit(self.cmd_vz_cms, tgt_vz, VEL_SLEW_Z_CM_S2, dt)
+        if low_agl and self.cmd_vz_cms > 0.0:
+            self.cmd_vz_cms = 0.0
         self.cmd_yaw_rate_dps = slew_limit(self.cmd_yaw_rate_dps, tgt_vyaw, VEL_SLEW_YAW_DPS2, dt)
 
         rem_ms = max(0, int(round((self.vel_deadline_t - now) * 1000.0)))
-        self._rem_x = int(round(self.cmd_vx_cms))
-        self._rem_y = int(round(self.cmd_vy_cms))
-        self._rem_z = int(round(self.cmd_vz_cms))
-        self._rem_yaw_ddeg = rem_ms // 10
-
-        apm.set_speed(
-            float(self.cmd_vx_cms),
-            float(self.cmd_vy_cms),
-            float(self.cmd_vz_cms),
-            float(self.cmd_yaw_rate_dps),
-        )
+        state, done = self.supervisor.step(telemetry, now, dt, self.cmd_vx_cms, self.cmd_vy_cms, self.cmd_vz_cms, float(rem_ms) / 100.0, vel_braking=False)
+        if done and state in TERMINAL_STATES:
+            self._clear_non_landing_states()
+            apm.set_speed(0.0, 0.0, 0.0, 0.0)
+            return
+        apm.set_speed(float(self.cmd_vx_cms), float(self.cmd_vy_cms), float(self.cmd_vz_cms), float(self.cmd_yaw_rate_dps))
 
     def tick_landing(self, telemetry: Optional["TelemetryData"], current_time: float) -> None:
-        """Execute descent at 50 cm/s until ground touch-down holds for 2.0 s, then disarm."""
         if not self.landing_active:
             return
-
         apm.set_speed(0, 0, LANDING_DESCENT_CM_S, 0.0)
-
         nav_relative_pos = telemetry.get("nav_relative_pos") if telemetry else None
         if nav_relative_pos and len(nav_relative_pos) >= 3 and nav_relative_pos[2] is not None:
             current_alt = nav_relative_pos[2]
-            self._rem_z = int(round(current_alt))
+            self.supervisor._rem[2] = int(round(current_alt))
             if current_alt <= LANDING_TOUCHDOWN_ALT_CM:
                 if self.landing_start_time is None:
                     self.landing_start_time = current_time
                 elif (current_time - self.landing_start_time) >= LANDING_TOUCHDOWN_HOLD_S:
-                    sys.stdout.write(
-                        f"\n[Python] Landing complete (Alt={current_alt:.1f}cm <= 3cm for 2s). Auto-Disarming.\n"
-                    )
+                    sys.stdout.write(f"\n[Python] Landing complete (Alt={current_alt:.1f}cm <= 3cm for 2s). Auto-Disarming.\n")
                     sys.stdout.flush()
                     apm.disarm()
-                    self.landing_active = False
-                    self.landing_start_time = None
-                    self._set_nav_status(int(CmdID.LAND), NAV_STATE_ARRIVED, urgent=True)
+                    self.landing_active, self.landing_start_time = False, None
+                    self.supervisor.finish(int(CmdID.LAND), NAV_STATE_ARRIVED, telemetry, dwell_ok=True)
             else:
                 self.landing_start_time = None
 
     # ------------------------------------------------------------------
-    # 7. Downlink 0xFD 0x07 Skill Status Publisher (TDM-friendly)
+    # 7. Downlink 0xFD 0x07 v2 Rev 2 (20B LE) Skill Status Publisher
     # ------------------------------------------------------------------
     def maybe_publish_nav_status(self, now: float, telemetry: Optional["TelemetryData"]) -> bool:
-        """
-        Publish `0xFD 0x07` (`12B` LE):
-          - Urgent 2-packet burst on any skill start / arrival / stop / rejection.
-          - Periodic `4 Hz` progress while a navigation skill is actively `RUNNING`.
-          - Zero packets (`0 Hz`) when idle, keeping downlink clean.
-        """
-        force = False
-        if self._urgent_nav_burst > 0:
-            force = True
-            self._urgent_nav_burst -= 1
-        elif self.skill_state == NAV_STATE_RUNNING and self.is_motion_active:
-            if self._last_nav_pub_t is not None and (now - self._last_nav_pub_t) < NAV_STATUS_INTERVAL_S:
-                return False
-            force = True
-        else:
-            return False
-
-        self._last_nav_pub_t = now
-        armed = bool(telemetry and (telemetry.get("sys_disarm_flag") is False))
-        state_flags = (self.skill_state & 0x0F)
-        if armed:
-            state_flags |= NAV_FLAG_ARMED
-        if self.low_agl_guard_active:
-            state_flags |= NAV_FLAG_LOW_AGL
-
-        try:
-            apm.push_broadcast(
-                pack_nav_status(
-                    skill_id=self.last_skill_id,
-                    state_flags=state_flags,
-                    rem_x=self._rem_x,
-                    rem_y=self._rem_y,
-                    rem_z=self._rem_z,
-                    rem_yaw_ddeg=self._rem_yaw_ddeg,
-                )
-            )
-            return True
-        except Exception:
-            return False
+        return self.supervisor.maybe_publish(now, telemetry, self.is_motion_active, apm.push_broadcast)
 
 
 g_flight_controller = FlightController()

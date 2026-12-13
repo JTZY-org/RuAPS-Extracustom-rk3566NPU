@@ -30,10 +30,11 @@ Protocol Architecture Map (MSP CMD 31 custom payload):
       0xFD 0x04   : Real-time quadrotor motor PWM telemetry (12B LE for 4 motors, `pack_motor_status`)
       0xFD 0x05   : Teaching PID Box Mode status (18B LE, `pack_box_status`)
       0xFD 0x06   : Target `track_id` lock status (8B LE, `pack_target_lock_status`)
-      0xFD 0x07   : Embodied navigation & skill execution status (12B LE, `pack_nav_status`)
+      0xFD 0x07   : Embodied navigation & skill execution status (20B LE v2 Rev2, `pack_nav_status`, compat with 12B v1)
 """
 from __future__ import annotations
 
+import math
 import struct
 from enum import IntEnum
 from typing import Iterable
@@ -158,15 +159,31 @@ ACTIVE_MODE_YAW_TURN = 6
 ACTIVE_MODE_TIMED_VEL = 7
 ACTIVE_MODE_LANDING = 8
 
-# Embodied navigation & skill execution status (0xFD 0x07)
+# Embodied navigation & skill execution status (0xFD 0x07, er2-embodied-cmd31-v2 Rev 2)
 NAV_STATE_IDLE = 0
 NAV_STATE_RUNNING = 1
 NAV_STATE_ARRIVED = 2
 NAV_STATE_STOPPED = 3
 NAV_STATE_REJECTED = 4
+NAV_STATE_SETTLED_RESIDUAL = 5
+NAV_STATE_STALLED_BLOCKED = 6
+NAV_STATE_SENSOR_DEGRADED = 7
+NAV_STATE_DIVERGING = 8
+NAV_STATE_TIMED_OUT = 9
 
-NAV_FLAG_ARMED = 0x10         # bit4: aircraft armed
-NAV_FLAG_LOW_AGL = 0x20       # bit5: < 25 cm sonar AGL ground-proximity guard active
+NAV_FLAG_ARMED = 0x10           # bit4: aircraft armed (sys_disarm_flag is False)
+NAV_FLAG_LOW_AGL = 0x20         # bit5: < 25 cm sonar AGL ground-proximity guard active
+NAV_FLAG_DWELL_VERIFIED = 0x40  # bit6: passed Gate 1-5 continuous >=350ms dwell check
+NAV_FLAG_EXT_V2_PRESENT = 0x80  # bit7: 20B er2-embodied-cmd31-v2 Rev 2 extension bytes [12..19] present
+
+# Byte 13 fault_flags (0x00 = healthy, bit=1 = fault active; bit0 reserved=0, no optical-flow hard binding)
+NAV_FAULT_FAILSAFE_OR_DISARM = 0x02 # bit1: sys_disarm_flag is True or (sys_failsafe_flag & 0x001F) != 0
+NAV_FAULT_ACCEL_CLIPPED = 0x04      # bit2: accel_clipped_times incremented during action
+NAV_FAULT_VEL_HIGH = 0x08           # bit3: Gate 3 velocity / yaw-rate not settled
+NAV_FAULT_ATT_TILTED = 0x10         # bit4: Gate 4 roll/pitch tilt or rate not settled
+NAV_FAULT_POS_STALLED = 0x20        # bit5: blocked / tilted when dynamic deadline expired
+NAV_FAULT_POS_DIVERGING = 0x40      # bit6: residual error growing continuously (>=600ms)
+NAV_FAULT_SONAR_LOW_AGL = 0x80      # bit7: 0 < rangefinder_agl_alt_cm < 25 cm
 
 # Downlink struct formats
 FMT_TRACK_FEEDBACK = "<BBBbhbhH"     # 11B: magic, sub(0x01), flags, turn, speed, axis, error_px, width
@@ -174,14 +191,21 @@ FMT_FLIGHT_FEEDBACK = "<BBBbbhhhhHH" # 17B: magic, sub(0x02), flags, pan, vert, 
 FMT_RANGE_FEEDBACK = "<BBBhhHH"      # 11B: magic, sub(0x03), flags, x_cms, size_err, ref_px, cur_px
 FMT_BOX_STATUS = "<BBBBhhhhHhh"      # 18B: magic, sub(0x05), flags, rsv, tgt_r, tgt_p, act_r, act_p, thr, ex, ey
 FMT_TARGET_LOCK_STATUS = "<BBBBHH"   # 8B:  magic, sub(0x06), flags, active_mode, selected_track_id, lost_ms
-FMT_NAV_STATUS = "<BBBBhhhh"         # 12B: magic, sub(0x07), skill_id, state_flags, rem_x, rem_y, rem_z, rem_yaw_ddeg
+FMT_NAV_STATUS = "<BBBBhhhh"         # 12B v1 prefix: magic, sub(0x07), skill_id, state_flags, rem_x, rem_y, rem_z, rem_yaw_ddeg
+FMT_NAV_STATUS_V2 = "<BBBBhhhhBBhhh" # 20B v2 Rev2: v1 prefix + action_seq(u8), fault_flags(u8), vx/vy/vz_body_cms(3*i16)
 
 
 # ==============================================================================
 # Clamping Helpers
 # ==============================================================================
+def _safe_int(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return 0
+    return int(round(value))
+
+
 def _clamp_i8(value: int) -> int:
-    iv = int(value)
+    iv = _safe_int(value)
     if iv < -128:
         return -128
     if iv > 127:
@@ -190,7 +214,7 @@ def _clamp_i8(value: int) -> int:
 
 
 def _clamp_i16(value: int) -> int:
-    iv = int(value)
+    iv = _safe_int(value)
     if iv < -32768:
         return -32768
     if iv > 32767:
@@ -198,8 +222,17 @@ def _clamp_i16(value: int) -> int:
     return iv
 
 
+def _clamp_u8(value: int) -> int:
+    iv = _safe_int(value)
+    if iv < 0:
+        return 0
+    if iv > 255:
+        return 255
+    return iv
+
+
 def _clamp_u16(value: int) -> int:
-    iv = int(value)
+    iv = _safe_int(value)
     if iv < 0:
         return 0
     if iv > 65535:
@@ -372,20 +405,47 @@ def pack_nav_status(
     rem_y: int,
     rem_z: int,
     rem_yaw_ddeg: int,
+    action_seq: int = 0,
+    fault_flags: int = 0,
+    vx_body_cms: int = 0,
+    vy_body_cms: int = 0,
+    vz_body_cms: int = 0,
+    v2: bool = True,
 ) -> bytes:
     """
-    Pack 0xFD 0x07 embodied navigation & skill execution status frame (12 bytes LE).
-    Layout: uint8 magic(0xFD), uint8 subtype(0x07), uint8 skill_id, uint8 state_flags,
-            int16 rem_x, int16 rem_y, int16 rem_z, int16 rem_yaw_ddeg.
+    Pack 0xFD 0x07 embodied navigation & skill execution status frame.
+    - v2 Rev 2 (default, 20B LE, er2-embodied-cmd31-v2):
+        [0..11]  magic(0xFD), sub(0x07), skill_id(u8), state_flags(u8 | 0x80),
+                 rem_x(i16), rem_y(i16), rem_z(i16), rem_yaw_ddeg(i16)
+        [12..13] action_seq(u8), fault_flags(u8, bit0 reserved=0)
+        [14..19] vx_body_cms(i16 +fwd), vy_body_cms(i16 +left), vz_body_cms(i16 +up)
+    - v1 (12B LE): legacy prefix only when v2=False.
     """
+    if not v2:
+        return struct.pack(
+            FMT_NAV_STATUS,
+            TELEMETRY_MAGIC,
+            TELEMETRY_SUBTYPE_NAV_STATUS,
+            int(skill_id) & 0xFF,
+            int(state_flags) & 0x7F,
+            _clamp_i16(rem_x),
+            _clamp_i16(rem_y),
+            _clamp_i16(rem_z),
+            _clamp_i16(rem_yaw_ddeg),
+        )
     return struct.pack(
-        FMT_NAV_STATUS,
+        FMT_NAV_STATUS_V2,
         TELEMETRY_MAGIC,
         TELEMETRY_SUBTYPE_NAV_STATUS,
         int(skill_id) & 0xFF,
-        int(state_flags) & 0xFF,
+        (int(state_flags) | NAV_FLAG_EXT_V2_PRESENT) & 0xFF,
         _clamp_i16(rem_x),
         _clamp_i16(rem_y),
         _clamp_i16(rem_z),
         _clamp_i16(rem_yaw_ddeg),
+        _clamp_u8(action_seq),
+        int(fault_flags) & 0xFE,  # bit0 reserved = 0 (no optical-flow hard binding)
+        _clamp_i16(vx_body_cms),
+        _clamp_i16(vy_body_cms),
+        _clamp_i16(vz_body_cms),
     )

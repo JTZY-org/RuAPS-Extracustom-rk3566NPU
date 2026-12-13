@@ -354,7 +354,7 @@ def _handle_gimbal_action(mode: int, pitch_param: int, laser_pwm: int) -> None:
         sc.step_pwm(int(pitch_param), laser_pwm=lpwm)
 
 
-def _check_disarm_edge(telemetry: Optional["TelemetryData"]) -> None:
+def _check_disarm_edge(telemetry: Optional["TelemetryData"], now: float) -> None:
     """Detect RC unlock -> lock edge (`sys_disarm_flag`: False -> True) when no `0xCB/0xCC` arrived."""
     global LAST_DISARM_FLAG
     if not telemetry:
@@ -364,7 +364,7 @@ def _check_disarm_edge(telemetry: Optional["TelemetryData"]) -> None:
         return
     locked = bool(flag)
     if LAST_DISARM_FLAG is False and locked:
-        flight_control.g_flight_controller.clear_position_targets()
+        flight_control.g_flight_controller.on_disarm(telemetry=telemetry, now=now)
         visual_tracker.g_visual_tracker.stop_all("disarm flag", always_zero_speed=True)
         if BOX_MODE_ACTIVE:
             box_mode.g_box_mode_controller.on_disarm()
@@ -405,7 +405,7 @@ def handle_broadcast_packets(packets: List[bytes], telemetry: Optional["Telemetr
                     )
                     sys.stdout.flush()
                     apm.disarm()
-                    fc.clear_position_targets()
+                    fc.on_disarm(telemetry=telemetry, now=now)
                     vt.stop_all("disarm cmd", always_zero_speed=True)
                     if BOX_MODE_ACTIVE:
                         box_mode.g_box_mode_controller.on_disarm()
@@ -416,7 +416,7 @@ def handle_broadcast_packets(packets: List[bytes], telemetry: Optional["Telemetr
                 continue
             action = p[1] if len(p) >= struct.calcsize(FMT_HOVER_STOP) else 0x01
             vt.stop_all("0xCF hover_stop", always_zero_speed=False)
-            fc.hover_stop("0xCF")
+            fc.hover_stop("0xCF", telemetry=telemetry)
             if action == 0x02:
                 tp.clear_target(now=now, reason="0xCF unlock")
 
@@ -430,9 +430,9 @@ def handle_broadcast_packets(packets: List[bytes], telemetry: Optional["Telemetr
                 if action == 1:
                     fc.clear_position_targets()
                     vt.stop_all("land", always_zero_speed=True)
-                    fc.start_landing(cmd_id)
+                    fc.start_landing(cmd_id, telemetry=telemetry, now=now)
                 elif action == 0:
-                    fc.cancel_landing(cmd_id)
+                    fc.cancel_landing(cmd_id, telemetry=telemetry)
 
         # 3. 0xD1: 2 bytes = Yaw Track switch; 5+ bytes = Relative Horizontal Move
         elif cmd_id == CmdID.POS_REL_HORIZ:
@@ -473,7 +473,7 @@ def handle_broadcast_packets(packets: List[bytes], telemetry: Optional["Telemetr
                 if vt.is_any_active:
                     vt.stop_all("D2 vert", always_zero_speed=False)
                 raw_cmd, target_alt = struct.unpack(FMT_POS_VERT, p[:size])
-                fc.start_vert(raw_cmd, target_alt, telemetry, raw_hex=p.hex(), raw_bytes=list(p[:size]))
+                fc.start_vert(raw_cmd, target_alt, telemetry, raw_hex=p.hex(), raw_bytes=list(p[:size]), now=now)
             else:
                 sys.stdout.write(
                     f"\n[Python] D2 packet too short / misaligned: len={len(p)} raw={p.hex()} "
@@ -583,7 +583,7 @@ def handle_broadcast_packets(packets: List[bytes], telemetry: Optional["Telemetr
             if len(p) >= size:
                 _, vx_cms, vy_cms, vz_cms, yaw_ddps, duration_ms = struct.unpack(FMT_TIMED_VELOCITY, p[:size])
                 vt.stop_all("D8 timed_vel", always_zero_speed=False)
-                fc.start_timed_velocity(vx_cms, vy_cms, vz_cms, yaw_ddps, duration_ms, now=now)
+                fc.start_timed_velocity(vx_cms, vy_cms, vz_cms, yaw_ddps, duration_ms, now=now, telemetry=telemetry)
 
         # 8d. Coordinated 4D Relative Pose Move (0xD9: 9B <Bhhhh>)
         elif cmd_id == CmdID.POSE_REL_4D:
@@ -682,7 +682,7 @@ def exchange(frame_bytes: bytes, width: int, height: int, pixfmt: int, telemetry
             servo_controller.g_servo_controller.update()
 
         # 4. Handle RC disarm edge (stop active tracking / release box mode ramp)
-        _check_disarm_edge(telemetry)
+        _check_disarm_edge(telemetry, start_time)
 
         # 5. Run shared visual target perception upstream once per frame
         active_mode_now = _current_active_mode_code()
@@ -723,7 +723,7 @@ def exchange(frame_bytes: bytes, width: int, height: int, pixfmt: int, telemetry
         #    overwrites the other (or gets overwritten by Step 6) in single-slot host buffers.
         if tp.has_urgent_status:
             tp.maybe_publish_lock_status(start_time, target_state, active_mode=active_mode_now)
-        elif fc.has_urgent_nav_status:
+        elif fc.is_urgent_nav_due(start_time):
             fc.maybe_publish_nav_status(start_time, telemetry)
         else:
             pushed_motor = telemetry_monitor.g_motor_telemetry.maybe_publish(telemetry, start_time)

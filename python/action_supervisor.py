@@ -10,7 +10,7 @@ if TYPE_CHECKING:
     from apm import TelemetryData
 
 NAV_SPEED_SIGN = (1, 1, 1)  # nav_speed -> FLU (+fwd, +left, +up)
-HARD_FAILSAFE_MASK = 0x001F
+HARD_FAILSAFE_MASK = 0x001C  # AngleLimit | MPUNoRespond | ESCNoRespond (exclude RCLose/FakeRCLose for Web GCS)
 LOW_AGL_GUARD_CM = 25.0
 
 # Declarative skill table: skill_id -> (m_xy, m_z, m_yaw, v_max, accel, dwell_s, is_timed_vel)

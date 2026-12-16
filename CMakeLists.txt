@@ -11,6 +11,9 @@ add_library(UserApp SHARED
     src/image/RgaProcessor.cpp
     src/npu/YoloEngine.cpp
     src/python/PythonEngine.cpp
+    src/uwb/UwbMini5Parser.cpp
+    src/uwb/UwbTrilaterator.cpp
+    src/uwb/UwbManager.cpp
 )
 
 target_compile_features(UserApp PRIVATE cxx_std_17)
@@ -77,6 +80,7 @@ install(FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/python/color_detector.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/python/box_mode.py"
     "${CMAKE_CURRENT_SOURCE_DIR}/python/apm.pyi"
+    "${CMAKE_CURRENT_SOURCE_DIR}/config/uwb_anchors.json"
     DESTINATION etc/rknn
 )
 install(PROGRAMS

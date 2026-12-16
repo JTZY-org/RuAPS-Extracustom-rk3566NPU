@@ -1,5 +1,6 @@
 #include "UserApp.hpp"
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <fstream>
@@ -11,12 +12,14 @@
 #include "src/npu/ProtocolSerializer.hpp"
 #include "src/npu/YoloEngine.hpp"
 #include "src/python/PythonEngine.hpp"
+#include "src/uwb/UwbManager.hpp"
 
 namespace
 {
     YoloEngine g_yoloEngine;
     RgaProcessor g_rgaProcessor;
     PythonEngine g_pythonEngine;
+    uwb::UwbManager g_uwbManager;
     unsigned int g_initPixFmt = 0;
 
     template <typename FnPtr>
@@ -136,6 +139,7 @@ extern "C" void UserAppInit(V4L2Tools::V4l2Info vinfo)
         g_yoloEngine.initialize();
         g_rgaProcessor.initialize(vinfo.ImgWidth, vinfo.ImgHeight, vinfo.PixFormat);
         g_pythonEngine.initialize(vinfo);
+        g_uwbManager.initialize("/etc/rknn/uwb_anchors.json");
     }
     catch (const std::exception &e)
     {
@@ -152,11 +156,13 @@ extern "C" void UserAppExChange(UserAppData data)
     try
     {
         // Guard against host RuAPM_Cli struct layout (ABI) mismatch
+        // Note: cameraFrame.width==0 && height==0 means no camera frame (camera offline/lag), NOT ABI mismatch.
         if ((g_initPixFmt != 0 && data.cameraFrame.width == static_cast<int>(g_initPixFmt)) ||
-            data.cameraFrame.width <= 0 || data.cameraFrame.width > 4096 ||
-            data.cameraFrame.height <= 0 || data.cameraFrame.height > 4096 ||
+            data.cameraFrame.width < 0 || data.cameraFrame.width > 4096 ||
+            data.cameraFrame.height < 0 || data.cameraFrame.height > 4096 ||
             (data.pushBroadcastData != nullptr && !isValidHostCallback(data.pushBroadcastData)) ||
-            (data.getBroadcastRecv != nullptr && !isValidHostCallback(data.getBroadcastRecv)))
+            (data.getBroadcastRecv != nullptr && !isValidHostCallback(data.getBroadcastRecv)) ||
+            (data.APMData.APMControllerUserTrackIn != nullptr && !isValidHostCallback(data.APMData.APMControllerUserTrackIn)))
         {
             static bool s_abiWarned = false;
             if (!s_abiWarned)
@@ -171,6 +177,22 @@ extern "C" void UserAppExChange(UserAppData data)
             return;
         }
 
+        const bool hasCameraFrame = (data.cameraFrame.width > 0 &&
+                                     data.cameraFrame.height > 0 &&
+                                     data.cameraFrame.data != nullptr);
+
+        static bool s_abiLogged = false;
+        if (!s_abiLogged)
+        {
+            s_abiLogged = true;
+            std::cout << "[UserApp] ABI OK: cameraFrame=" << data.cameraFrame.width << "x" << data.cameraFrame.height
+                      << " (hasFrame=" << (hasCameraFrame ? 1 : 0) << ")"
+                      << ", pushBroadcast=" << (data.pushBroadcastData != nullptr ? "OK" : "null")
+                      << ", getBroadcast=" << (data.getBroadcastRecv != nullptr ? "OK" : "null")
+                      << ", UserTrackIn=" << (data.APMData.APMControllerUserTrackIn != nullptr ? "OK" : "null")
+                      << std::endl;
+        }
+
         std::vector<std::vector<uint8_t>> broadcastPackets;
         if (isValidHostCallback(data.getBroadcastRecv))
         {
@@ -181,37 +203,59 @@ extern "C" void UserAppExChange(UserAppData data)
             }
         }
 
-        // 1. Hardware RGA2 preprocessing (<4GB DMA-BUF pipeline; zero NPU software rotation)
-        const size_t rawNv12Size = data.cameraFrame.size;
-        const int rawDmabufFd = data.cameraFrame.dmabufFD;
-        const int rawWidth = data.cameraFrame.width;
-        const int rawHeight = data.cameraFrame.height;
-        const int currentAngle = getFlipAngle();
-        const bool swapWh = (currentAngle == 90 || currentAngle == 270);
-
-        uint8_t *rotatedFrame = g_rgaProcessor.rotateFrame(data.cameraFrame, currentAngle);
-        const bool isRgaRotated = (currentAngle == 0) || (rotatedFrame == g_rgaProcessor.getFrameBuffer());
-        const int finalWidth = (isRgaRotated && swapWh) ? rawHeight : rawWidth;
-        const int finalHeight = (isRgaRotated && swapWh) ? rawWidth : rawHeight;
-        const size_t rotatedSize = (rotatedFrame == g_rgaProcessor.getFrameBuffer()) ? g_rgaProcessor.getBufferSize() : rawNv12Size;
-
-        const int bgrSrcFd = (rotatedFrame == data.cameraFrame.data) ? rawDmabufFd : -1;
-        const bool wantPyBgr = isPythonBgrEnabled();
-        const bool bgrConverted = (wantPyBgr && isRgaRotated && rotatedFrame != nullptr &&
-                                   g_rgaProcessor.convertToBgr24(rotatedFrame, bgrSrcFd, true));
-        if (wantPyBgr && bgrConverted)
+        // Feed current AGL altitude (meters) to UWB height-compensated trilateration (lock-free atomic)
+        if (data.APMData._RangeFinder_AGLAltCM != nullptr && std::isfinite(*data.APMData._RangeFinder_AGLAltCM))
         {
-            data.cameraFrame.data = g_rgaProcessor.getBgrBuffer();
-            data.cameraFrame.size = g_rgaProcessor.getBgrBufferSize();
-            data.cameraFrame.width = finalWidth;
-            data.cameraFrame.height = finalHeight;
+            g_uwbManager.updateAltitudeM(*data.APMData._RangeFinder_AGLAltCM * 0.01);
+        }
+        else if (data.APMData._Baro_AGLAltitudeCM != nullptr && std::isfinite(*data.APMData._Baro_AGLAltitudeCM))
+        {
+            g_uwbManager.updateAltitudeM(static_cast<double>(*data.APMData._Baro_AGLAltitudeCM) * 0.01);
+        }
+
+        // 1. Hardware RGA2 preprocessing (<4GB DMA-BUF pipeline; zero NPU software rotation)
+        uint8_t *rotatedFrame = nullptr;
+        int finalWidth = 0;
+        int finalHeight = 0;
+        size_t rotatedSize = 0;
+        if (hasCameraFrame)
+        {
+            const size_t rawNv12Size = data.cameraFrame.size;
+            const int rawDmabufFd = data.cameraFrame.dmabufFD;
+            const int rawWidth = data.cameraFrame.width;
+            const int rawHeight = data.cameraFrame.height;
+            const int currentAngle = getFlipAngle();
+            const bool swapWh = (currentAngle == 90 || currentAngle == 270);
+
+            rotatedFrame = g_rgaProcessor.rotateFrame(data.cameraFrame, currentAngle);
+            const bool isRgaRotated = (currentAngle == 0) || (rotatedFrame == g_rgaProcessor.getFrameBuffer());
+            finalWidth = (isRgaRotated && swapWh) ? rawHeight : rawWidth;
+            finalHeight = (isRgaRotated && swapWh) ? rawWidth : rawHeight;
+            rotatedSize = (rotatedFrame == g_rgaProcessor.getFrameBuffer()) ? g_rgaProcessor.getBufferSize() : rawNv12Size;
+
+            const int bgrSrcFd = (rotatedFrame == data.cameraFrame.data) ? rawDmabufFd : -1;
+            const bool wantPyBgr = isPythonBgrEnabled();
+            const bool bgrConverted = (wantPyBgr && isRgaRotated && rotatedFrame != nullptr &&
+                                       g_rgaProcessor.convertToBgr24(rotatedFrame, bgrSrcFd, true));
+            if (wantPyBgr && bgrConverted)
+            {
+                data.cameraFrame.data = g_rgaProcessor.getBgrBuffer();
+                data.cameraFrame.size = g_rgaProcessor.getBgrBufferSize();
+                data.cameraFrame.width = finalWidth;
+                data.cameraFrame.height = finalHeight;
+            }
+            else
+            {
+                data.cameraFrame.data = nullptr;
+                data.cameraFrame.size = 0;
+                data.cameraFrame.width = finalWidth;
+                data.cameraFrame.height = finalHeight;
+            }
         }
         else
         {
             data.cameraFrame.data = nullptr;
             data.cameraFrame.size = 0;
-            data.cameraFrame.width = finalWidth;
-            data.cameraFrame.height = finalHeight;
         }
 
         // 2. Flush completed NPU 0xFE packets on this host thread first
@@ -224,8 +268,8 @@ extern "C" void UserAppExChange(UserAppData data)
         // 3. Non-blocking bridge to independent 200 Hz Python control thread & 1000 Hz C++ RT smoother
         g_pythonEngine.onHostFrame(data, broadcastPackets, validPushCallback);
 
-        // 3. Submit upright frame to NPU async pipeline (optional rate cap via /etc/rknn/npu_max_fps)
-        if (rotatedFrame != nullptr &&
+        // 4. Submit upright frame to NPU async pipeline (optional rate cap via /etc/rknn/npu_max_fps)
+        if (hasCameraFrame && rotatedFrame != nullptr &&
             finalWidth >= 2 && finalHeight >= 2 &&
             (finalWidth % 2 == 0) && (finalHeight % 2 == 0) &&
             finalWidth <= 4096 && finalHeight <= 4096)

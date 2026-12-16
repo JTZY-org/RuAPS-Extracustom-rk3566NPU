@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "device": "/dev/ttyS2",
+  "baudrate": 115200,
+  "frame": "local_enu",
+  "tag_id": 0,
+  "timeout_ms": 2500,
+  "default_dz_m": 0.0,
+  "two_anchor_side": 1,
+  "max_rmse_m": 0.50,
+  "anchors": [
+    { "id": 5, "label": "a5", "x_m": 0.00, "y_m": 0.00, "z_m": 0.00, "offset_m": -0.100, "enabled": true },
+    { "id": 8, "label": "a8", "x_m": 0.42, "y_m": 0.00, "z_m": 0.00, "offset_m": -0.147, "enabled": true },
+    { "id": 6, "label": "a6", "x_m": 0.21, "y_m": 0.50, "z_m": 0.00, "offset_m": -0.100, "enabled": true }
+  ]
+}

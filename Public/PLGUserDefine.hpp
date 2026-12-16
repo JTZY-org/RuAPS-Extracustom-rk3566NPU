@@ -90,14 +90,19 @@ struct ControllerData
     void (*APMControllerSpeed)(int x, int y, int z, float yawdegs);                   // In CM/S, yawdegs in deg/s
     void (*APMControllerServo)(int pin, int PWMInUs);                                 // you can override Motor output for fun, PWM is 1000 - 2000, If Oneshot enable, only oneshot here, use PWM for servo
 
-    void (*APMControllerCBTRSet)(float AngleRate_Pitch, float AngleRate__Roll, float AngleRate___Yaw,
+    void (*APMControllerCBTRSet)(float AngleRate_Pitch, float AngleRate__Roll, float AngleRate___Yaw, // In deg/degs, throttle 1000 - 2000
                                  float Angle_Pitch, float Angle__Roll, float Angle___Yaw,
                                  float Throttle);
-    void (*APMControllerPIDSet)(float AngleLimGain_Pitch, float AngleLimGain__Roll, float AngleLimGain___Yaw,
+    void (*APMControllerPIDSet)(float AngleLimGain_Pitch, float AngleLimGain__Roll, float AngleLimGain___Yaw, // after gain, default 1.0, such as if D is 35, 2.0 is 70
                                 float AngleGain_Pitch, float AngleGain__Roll, float AngleGain___Yaw,
                                 float PSet_Pitch, float PSet__Roll, float PSet___Yaw,
                                 float ISet_Pitch, float ISet__Roll, float ISet___Yaw,
                                 float DSet_Pitch, float DSet__Roll, float DSet___Yaw);
+
+    void (*APMControllerUserTrackIn)(float speedX, float speedY, float speedZ, // In cm or cm/s, flow beta is 1.0 and betaSpeed 2.0, same as gps
+                                     float posX, float posY, float posZ,       // but in Z, TOF is 3.7 & 6.2, baro is 0.35, check sensor state
+                                     bool posOK, bool speedOK, bool posZOK, bool speedZOK,
+                                     float beta, float betaSpeed, float betaZ, float betaSpeedZ);
 };
 
 struct UserAppData
